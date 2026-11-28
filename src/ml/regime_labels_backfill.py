@@ -73,6 +73,9 @@ def main() -> int:
     ap.add_argument("--end", required=True, help="YYYY-MM-DD (exclusive)")
     ap.add_argument("--model-dir", default="models")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--window", type=int, default=500,
+                    help="bars passed to the model per label, ending at that bar. Default 500 = "
+                         "the live regime-pusher (KLINE_LIMIT). 0 = all history (old behaviour).")
     ap.add_argument("--warmup", type=int, default=500,
                     help="extra bars fetched before --start so the first in-window label has full feature context")
     args = ap.parse_args()
@@ -93,15 +96,20 @@ def main() -> int:
         raise SystemExit(f"No clean model for {args.pair} in {args.model_dir}")
     clf = models[args.pair]
 
-    # One label per in-window bar, computed from bars up to and including it
-    # (iloc[:i+1]) -> no lookahead. compute_regime predicts the last row.
+    # One label per in-window bar, computed from the `--window` bars ending at
+    # (and including) it -> no lookahead. compute_regime predicts the last row.
+    # The live pusher feeds exactly the last 500 closed bars; long-memory
+    # indicators (EMA/ADX) depend on window length, so an all-history window
+    # (the old iloc[:i+1]) could label differently from live — and grows slower
+    # with every bar.
     timeline = []
     confs = []
     for i in range(len(df)):
         ts = df.index[i]
         if ts < window_start or ts >= window_end:
             continue
-        res = compute_regime(df.iloc[: i + 1], clf)
+        lo = max(0, i + 1 - args.window) if args.window > 0 else 0
+        res = compute_regime(df.iloc[lo: i + 1], clf)
         if res is None:
             continue
         regime, conf = res

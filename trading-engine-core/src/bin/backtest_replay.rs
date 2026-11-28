@@ -44,6 +44,14 @@ fn parse_engine(s: &str) -> Option<EngineKind> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Strategy logs are silent unless RUST_LOG is set (e.g. RUST_LOG=info) —
+    // keeps sweep/batch output clean while allowing diagnosis.
+    if std::env::var("RUST_LOG").is_ok() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_writer(std::io::stderr)
+            .try_init();
+    }
     // ---- Arg parsing (no extra dep; std::env::args iteration) ----
     // Positional: <pair> <months> <engine-or-config-path>
     // Flags:      --engine NAME, --config PATH
@@ -162,9 +170,14 @@ async fn main() -> anyhow::Result<()> {
     // ---- Build ReplayConfig ----
     // tick/step: prefer the configured pair entry; fall back to first pair
     // (Phase-1 behavior when the requested symbol isn't in cfg.pairs).
+    // Config keys pairs as "BNB-USDT" while bars load as "BNBUSDT"; match either
+    // form. A miss used to fall back to an ARBITRARY pair's tick/step (HashMap
+    // order), e.g. DOGE's step of 1 coin applied to BNB.
+    let norm = |s: &str| s.replace('-', "").to_uppercase();
     let (tick_size, step_size) = cfg
         .pairs
         .get(&pair)
+        .or_else(|| cfg.pairs.values().find(|p| norm(&p.symbol) == norm(&pair)))
         .map(|p| (p.tick_size, p.step_size))
         .or_else(|| cfg.pairs.values().next().map(|p| (p.tick_size, p.step_size)))
         .unwrap_or((0.01, 0.0001));
