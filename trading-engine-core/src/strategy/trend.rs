@@ -88,6 +88,13 @@ pub struct TrendPosition {
     /// full 8h interval.
     #[serde(default)]
     pub last_funding_time: i64,
+    /// Entry fee per unit (from the entry fill) — charged to each exit slice.
+    #[serde(default)]
+    pub entry_fee_per_unit: f64,
+    /// Fee as a fraction of notional on the entry fill; used to estimate the
+    /// exit fee when the exit is booked (corrected when the exit fills).
+    #[serde(default)]
+    pub fee_rate: f64,
 }
 
 impl TrendPosition {
@@ -175,6 +182,13 @@ pub struct TrendStrategy {
     pending_entry_notional: f64,
     /// Monotonic counter for entry client ids.
     entry_seq: u64,
+    /// Exit P&L is booked when the exit is decided (net of estimated fees).
+    /// These track exits still awaiting their fill so on_fill can correct the
+    /// booked P&L to the real fill price and fee.
+    pending_exit_close_side: Option<OrderSide>,
+    pending_exit_open_qty: f64,
+    pending_exit_px: f64,
+    pending_exit_fee_rate: f64,
     /// Client ids to cancel on the next engine cycle (stale entries).
     cancel_queue: Vec<String>,
     /// Snapshot captured when the current entry intent was emitted.
@@ -244,6 +258,10 @@ impl TrendStrategy {
             pending_entry_since_ms: 0,
             pending_entry_notional: 0.0,
             entry_seq: 0,
+            pending_exit_close_side: None,
+            pending_exit_open_qty: 0.0,
+            pending_exit_px: 0.0,
+            pending_exit_fee_rate: 0.0,
             cancel_queue: Vec::new(),
             entry_attribution: None,
             pending_exit_qty: 0.0,
@@ -273,6 +291,14 @@ impl TrendStrategy {
     ) -> Self {
         self.position_registry = Some(registry);
         self
+    }
+
+    /// Remember an exit booked at `px` so its fill can correct the P&L.
+    fn arm_exit_correction(&mut self, position_side: OrderSide, px: f64, qty: f64, fee_rate: f64) {
+        self.pending_exit_close_side = Some(close_side(position_side));
+        self.pending_exit_open_qty += qty;
+        self.pending_exit_px = px;
+        self.pending_exit_fee_rate = fee_rate;
     }
 
     /// Forget the outstanding entry (filled, cancelled or superseded).
@@ -777,7 +803,8 @@ impl Strategy for TrendStrategy {
                 let sl = pos.stop_loss;
                 let tp_target = pos.tp_levels.last().map(|t| t.price).unwrap_or(entry);
                 let et = pos.entry_time;
-                let pnl = trade_pnl(side, entry, current_price, qty);
+                let pnl = net_trade_pnl(side, entry, current_price, qty, pos.entry_fee_per_unit, pos.fee_rate);
+                self.arm_exit_correction(side, current_price, qty, pos.fee_rate);
                 self.realized_pnl += pnl;
                 self.pending_entry = None;
                 self.pending_exit_qty = 0.0;
@@ -954,9 +981,11 @@ impl Strategy for TrendStrategy {
                 let side = pos.side;
                 let entry = pos.entry_price;
                 let qty = pos.remaining_qty;
-                let pnl = trade_pnl(side, entry, current_price, qty);
+                let pnl = net_trade_pnl(side, entry, current_price, qty, pos.entry_fee_per_unit, pos.fee_rate);
+                let fee_rate = pos.fee_rate;
                 let is_breakeven = (effective_stop - pos.entry_price).abs() < 1e-9;
                 let reason = if is_breakeven { "breakeven_stop" } else { "trailing_stop" };
+                self.arm_exit_correction(side, current_price, qty, fee_rate);
                 self.realized_pnl += pnl;
                 self.position = None;
                 self.pending_entry = None;
@@ -977,6 +1006,8 @@ impl Strategy for TrendStrategy {
             // TP partial exits — collect events to journal after the mutable borrow ends.
             let tp_side = pos.side;
             let tp_entry = pos.entry_price;
+            let tp_fee_pu = pos.entry_fee_per_unit;
+            let tp_fee_rate = pos.fee_rate;
             let mut tp_exits: Vec<(f64, f64, &'static str)> = Vec::new();
             for (idx, tp) in pos.tp_levels.iter_mut().enumerate() {
                 if tp.filled { continue; }
@@ -985,7 +1016,7 @@ impl Strategy for TrendStrategy {
                     if sell_qty > 0.0 {
                         tp.filled = true;
                         pos.remaining_qty -= sell_qty;
-                        let pnl = trade_pnl(tp_side, tp_entry, current_price, sell_qty);
+                        let pnl = net_trade_pnl(tp_side, tp_entry, current_price, sell_qty, tp_fee_pu, tp_fee_rate);
                         self.realized_pnl += pnl;
                         self.pending_exit_qty += sell_qty;
                         let reason = if idx == 0 { "tp1" } else { "tp2" };
@@ -1001,6 +1032,9 @@ impl Strategy for TrendStrategy {
                 }
             }
             // Journal TP fills now that `pos` is no longer borrowed.
+            for (qty, _, _) in &tp_exits {
+                self.arm_exit_correction(tp_side, current_price, *qty, tp_fee_rate);
+            }
             for (qty, pnl, reason) in &tp_exits {
                 if let Some((s, ep, sl, tp_target, et)) = snap {
                     self.log_close(s, ep, current_price, *qty, *pnl, sl, tp_target, reason, ctx.timestamp, et);
@@ -1017,7 +1051,9 @@ impl Strategy for TrendStrategy {
                     let side = pos.side;
                     let entry = pos.entry_price;
                     let qty = pos.remaining_qty;
-                    let pnl = trade_pnl(side, entry, current_price, qty);
+                    let pnl = net_trade_pnl(side, entry, current_price, qty, pos.entry_fee_per_unit, pos.fee_rate);
+                    let fee_rate = pos.fee_rate;
+                    self.arm_exit_correction(side, current_price, qty, fee_rate);
                     self.realized_pnl += pnl;
                     self.position = None;
                     self.pending_entry = None;
@@ -1192,6 +1228,9 @@ impl Strategy for TrendStrategy {
                 if total > 0.0 {
                     pos.entry_price = (pos.entry_price * pos.remaining_qty + fill.price * fill.quantity) / total;
                 }
+                if total > 0.0 {
+                    pos.entry_fee_per_unit = (pos.entry_fee_per_unit * (total - fill.quantity) + fill.fee) / total;
+                }
                 pos.quantity += fill.quantity;
                 pos.remaining_qty = total;
                 warn!("[{}] Extra entry fill {:.4} @ {:.4} merged into open position (now {:.4})",
@@ -1227,6 +1266,8 @@ impl Strategy for TrendStrategy {
                 // measured from open, not from epoch (0) — which would charge a
                 // full 8h immediately. Restored positions back-fill this in load_position.
                 last_funding_time: fill.timestamp,
+                entry_fee_per_unit: if fill.quantity > 0.0 { fill.fee / fill.quantity } else { 0.0 },
+                fee_rate: if fill.quantity > 0.0 && fill.price > 0.0 { fill.fee / (fill.quantity * fill.price) } else { 0.0 },
             });
             self.save_position();
             self.pending_exit_qty = 0.0;
@@ -1236,6 +1277,27 @@ impl Strategy for TrendStrategy {
         // A fill may exceed the quantity already booked by a reactive exit
         // (for example, an external/manual reduce order); only that excess
         // reconciles against the position here.
+        // Correct an exit booked at decision time to its real fill price and fee.
+        if let Some(cs) = self.pending_exit_close_side {
+            if fill.side == cs && self.pending_exit_open_qty > 0.0 {
+                let q = fill.quantity.min(self.pending_exit_open_qty);
+                // closing a long sells (+), closing a short buys (−)
+                let dir = if cs == OrderSide::Sell { 1.0 } else { -1.0 };
+                let fee_share = if fill.quantity > 0.0 { fill.fee * q / fill.quantity } else { 0.0 };
+                let est_fee = self.pending_exit_fee_rate * self.pending_exit_px * q;
+                self.realized_pnl += dir * (fill.price - self.pending_exit_px) * q - (fee_share - est_fee);
+                self.pending_exit_open_qty -= q;
+                if self.pending_exit_open_qty <= 1e-12 {
+                    self.pending_exit_open_qty = 0.0;
+                    self.pending_exit_close_side = None;
+                }
+                if self.position.is_none() {
+                    // full exit: already booked; nothing left to reconcile
+                    self.save_position();
+                    return Ok(Vec::new());
+                }
+            }
+        }
         // An exit fill must be on the closing side of the open position. Anything
         // else (no position, or a same-side fill) is not ours to reconcile.
         match &self.position {
@@ -1348,6 +1410,13 @@ fn close_side(side: OrderSide) -> OrderSide {
 
 /// Realized PnL of a closed slice, sign-correct for both long and short.
 /// Long: (exit-entry)·qty. Short: (entry-exit)·qty.
+/// Exit P&L net of the entry fee share and an estimated exit fee (same fee
+/// rate as the entry fill). Corrected to the real fill on the exit fill.
+fn net_trade_pnl(side: OrderSide, entry_price: f64, exit_price: f64, qty: f64,
+                 entry_fee_per_unit: f64, fee_rate: f64) -> f64 {
+    trade_pnl(side, entry_price, exit_price, qty) - entry_fee_per_unit * qty - fee_rate * exit_price * qty
+}
+
 fn trade_pnl(side: OrderSide, entry_price: f64, exit_price: f64, qty: f64) -> f64 {
     match side {
         OrderSide::Buy => (exit_price - entry_price) * qty,
@@ -1606,7 +1675,7 @@ mod tests {
             side: OrderSide::Sell, entry_price: 100.0, stop_loss: short_stop,
             quantity: 2.0, remaining_qty: 2.0, trailing_stop: None,
             highest_since_entry: 100.0, lowest_since_entry: 100.0, tp_levels: vec![],
-            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0,
+            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0, entry_fee_per_unit: 0.0, fee_rate: 0.0,
         });
         let realized_before = s.realized_pnl;
         // Price rises ABOVE the short stop → effective_stop hit ( Sell: price>=stop).
@@ -1631,7 +1700,7 @@ mod tests {
             side: OrderSide::Sell, entry_price: 100.0, stop_loss: short_stop,
             quantity: 2.0, remaining_qty: 2.0, trailing_stop: None,
             highest_since_entry: 100.0, lowest_since_entry: 100.0, tp_levels: vec![],
-            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0,
+            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0, entry_fee_per_unit: 0.0, fee_rate: 0.0,
         });
         // Price falls to +1R (entry − risk) → breakeven promotion fires; no exit.
         let ctx = tick_at(100.0 - risk);
@@ -1655,7 +1724,7 @@ mod tests {
             side: OrderSide::Buy, entry_price: 100.0, stop_loss: long_stop,
             quantity: 1.0, remaining_qty: 1.0, trailing_stop: None,
             highest_since_entry: 100.0, lowest_since_entry: 100.0, tp_levels: vec![],
-            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0,
+            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0, entry_fee_per_unit: 0.0, fee_rate: 0.0,
         });
         let ctx = tick_at(100.0 + risk);
         let _ = run_tick(&mut s, ctx);
@@ -1674,7 +1743,7 @@ mod tests {
             side: OrderSide::Buy, entry_price: 100.0, stop_loss: long_stop,
             quantity: 1.0, remaining_qty: 1.0, trailing_stop: None,
             highest_since_entry: 100.0, lowest_since_entry: 100.0, tp_levels: vec![],
-            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0,
+            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0, entry_fee_per_unit: 0.0, fee_rate: 0.0,
         });
         let ctx = tick_at(100.0 + risk * 0.5);
         let _ = run_tick(&mut s, ctx);
@@ -1693,7 +1762,7 @@ mod tests {
             side: OrderSide::Buy, entry_price: 100.0, stop_loss: long_stop,
             quantity: 2.0, remaining_qty: 2.0, trailing_stop: None,
             highest_since_entry: 100.0, lowest_since_entry: 100.0, tp_levels: vec![],
-            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0,
+            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0, entry_fee_per_unit: 0.0, fee_rate: 0.0,
         });
         // 1) Up move ratchets the trail above entry; no exit (price > trail).
         let _ = run_tick(&mut s, tick_at(110.0));
@@ -1723,7 +1792,7 @@ mod tests {
             side: OrderSide::Buy, entry_price: 100.0, stop_loss: long_stop,
             quantity: 2.0, remaining_qty: 2.0, trailing_stop: None,
             highest_since_entry: 100.0, lowest_since_entry: 100.0, tp_levels: vec![],
-            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0,
+            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0, entry_fee_per_unit: 0.0, fee_rate: 0.0,
         });
         let ctx = tick_at(long_stop);
         let orders = run_tick(&mut s, ctx);
@@ -1911,7 +1980,7 @@ mod tests {
             side: OrderSide::Sell, entry_price: 100.0, stop_loss: 110.0,
             quantity: 1.0, remaining_qty: 1.0, trailing_stop: None,
             highest_since_entry: 100.0, lowest_since_entry: 100.0, tp_levels: vec![],
-            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0,
+            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0, entry_fee_per_unit: 0.0, fee_rate: 0.0,
         });
         // Spot mid is 100 here; the perp override must force current_price to 50.
         let _ = run_tick(&mut s, tick_at(100.0));
@@ -1940,7 +2009,7 @@ mod tests {
             side: OrderSide::Sell, entry_price: 100.0, stop_loss: 100.0, // breakeven
             quantity: 2.0, remaining_qty: 2.0, trailing_stop: Some(93.0),
             highest_since_entry: 100.0, lowest_since_entry: 90.0, tp_levels: vec![],
-            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 1_700_000_001_000,
+            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 1_700_000_001_000, entry_fee_per_unit: 0.0, fee_rate: 0.0,
         });
         let orders = run_tick(&mut s, tick_at(100.0));
         // current_price = 95 (perp override for SHORT).
@@ -1969,7 +2038,7 @@ mod tests {
             side: OrderSide::Buy, entry_price: 100.0, stop_loss: long_stop,
             quantity: 2.0, remaining_qty: 2.0, trailing_stop: None,
             highest_since_entry: 100.0, lowest_since_entry: 100.0, tp_levels: vec![],
-            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 1_700_000_001_000,
+            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 1_700_000_001_000, entry_fee_per_unit: 0.0, fee_rate: 0.0,
         });
         // Price drops below the initial stop → merged block fires a Market exit.
         let ctx = tick_at(long_stop - 1.0);
@@ -1994,7 +2063,7 @@ mod tests {
             side: OrderSide::Sell, entry_price: 100.0, stop_loss: 110.0,
             quantity: 1.0, remaining_qty: 1.0, trailing_stop: None,
             highest_since_entry: 100.0, lowest_since_entry: 100.0, tp_levels: vec![],
-            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0,
+            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0, entry_fee_per_unit: 0.0, fee_rate: 0.0,
         };
         let mut v = serde_json::to_value(&TrendPositionState {
             position: pos, realized_pnl: 0.0, pending_exit_qty: 0.0, initial_risk: 0.0,
@@ -2056,7 +2125,7 @@ mod tests {
             side: OrderSide::Sell, entry_price: 100.0, stop_loss: 110.0,
             quantity: 1.0, remaining_qty: 1.0, trailing_stop: None,
             highest_since_entry: 100.0, lowest_since_entry: 100.0, tp_levels: vec![],
-            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0,
+            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0, entry_fee_per_unit: 0.0, fee_rate: 0.0,
         });
         let before = s.realized_pnl;
         let _ = run_tick(&mut s, tick_at(100.0));
@@ -2191,7 +2260,7 @@ mod tests {
             side: OrderSide::Buy, entry_price: 100.0, stop_loss: stop,
             quantity: 2.0, remaining_qty: 2.0, trailing_stop: None,
             highest_since_entry: 100.0, lowest_since_entry: 100.0, tp_levels: vec![],
-            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0,
+            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0, entry_fee_per_unit: 0.0, fee_rate: 0.0,
         });
         let orders = run_tick(&mut s, tick_at_regime(last, MarketRegime::Ranging, 0.8));
         assert!(orders.iter().all(|o| o.reduce_only),
@@ -2210,7 +2279,7 @@ mod tests {
             side: OrderSide::Buy, entry_price: 100.0, stop_loss: long_stop,
             quantity: 2.0, remaining_qty: 2.0, trailing_stop: None,
             highest_since_entry: 100.0, lowest_since_entry: 100.0, tp_levels: vec![],
-            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0,
+            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0, entry_fee_per_unit: 0.0, fee_rate: 0.0,
         });
         let realized_before = s.realized_pnl;
 
@@ -2250,7 +2319,7 @@ mod tests {
             side: OrderSide::Buy, entry_price: 100.0, stop_loss: long_stop,
             quantity: 2.0, remaining_qty: 2.0, trailing_stop: None,
             highest_since_entry: 100.0, lowest_since_entry: 100.0, tp_levels: vec![],
-            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0,
+            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0, entry_fee_per_unit: 0.0, fee_rate: 0.0,
         });
         let realized_before = s.realized_pnl;
 
@@ -2435,5 +2504,32 @@ mod tests {
         s.on_order_dropped(&format!("owner:2#{cid}"));
         assert!(s.pending_entry.is_none() && s.deployed_capital() == 0.0);
         assert_eq!(entries(&run_tick(&mut s, tick_at(last))).len(), 1, "can enter again");
+    }
+
+    #[test]
+    fn exits_are_booked_net_of_fees_and_corrected_on_fill() {
+        let last = 100.0 * 1.005_f64.powi(259);
+        let mut s = uptrend_strategy();
+        let cid = entries(&run_tick(&mut s, tick_at(last)))[0].client_order_id.clone().unwrap();
+        // entry fill: 10 units @ 100, fee 0.5 (5 bps)
+        let mut f = entry_fill(Some(&format!("owner:2#{cid}")), OrderSide::Buy, 100.0, 10.0);
+        f.fee = 0.5;
+        run_fill(&mut s, f);
+        let pos = s.position.as_ref().unwrap();
+        assert!((pos.entry_fee_per_unit - 0.05).abs() < 1e-12 && (pos.fee_rate - 0.0005).abs() < 1e-12);
+        // force a full exit at 110 (booked at decision time)
+        s.realized_pnl = 0.0;
+        s.force_flat();
+        let mut ctx = tick_at(110.0);
+        ctx.recent_bars = Vec::new();
+        run_tick(&mut s, ctx);
+        // gross 100 − entry fee 0.5 − est. exit fee 0.55
+        assert!((s.realized_pnl - (100.0 - 0.5 - 0.55)).abs() < 1e-9, "booked {}", s.realized_pnl);
+        // the exit actually fills at 109.9 with fee 0.6 → correct to the real fill
+        let mut x = entry_fill(Some("owner:2#"), OrderSide::Sell, 109.9, 10.0);
+        x.fee = 0.6;
+        run_fill(&mut s, x);
+        assert!((s.realized_pnl - (99.0 - 0.5 - 0.6)).abs() < 1e-9, "corrected {}", s.realized_pnl);
+        assert!(s.pending_exit_close_side.is_none());
     }
 }
