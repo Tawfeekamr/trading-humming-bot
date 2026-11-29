@@ -5,6 +5,7 @@ Receives messages from ChannelListener, parses via GLM, validates,
 and executes. Supports audit mode (paper trade) for measuring signal quality.
 """
 
+import html
 import logging
 import os
 import time
@@ -16,8 +17,10 @@ from decimal import Decimal
 from enum import Enum
 from typing import Optional, Callable
 
-from .channel_listener import ChannelListener
-from .signal_parser import SignalParser, ParsedSignal, SignalAction, SignalConfidence, _extract_candidate_pair
+from .channel_listener import ChannelListener, message_key
+from .signal_parser import (SignalParser, ParsedSignal, SignalAction, SignalConfidence,
+                            _extract_candidate_pair, order_take_profits)
+from .futures_math import pnl as side_pnl
 from .signal_validator import SignalValidator
 from .signal_risk import SignalRiskGuard, LiquidationBufferError
 from .signal_position import SignalPositionManager, SignalPosition
@@ -29,6 +32,10 @@ logger = logging.getLogger(__name__)
 
 # Default tolerance for a DeepSeek-tuned entry beyond the signal's entry zone.
 MAX_TUNED_ENTRY_PCT = 3.0
+
+# Where the engine persists its small state files (seen message keys, daily-loss
+# guard). Read at engine construction, so tests can point it at a temp dir.
+STATE_DIR = "data"
 
 
 def entry_chase_reason(side: str, price: float, entry_low: Optional[float],
@@ -45,7 +52,11 @@ def entry_chase_reason(side: str, price: float, entry_low: Optional[float],
     """
     if not price or price <= 0:
         return None
-    tp1 = take_profits[0] if take_profits else None
+    # TP1 = the NEAREST target for the side, picked by value so a ladder in the
+    # wrong order (e.g. a short sorted ascending) cannot pick the farthest one.
+    tp1 = None
+    if take_profits:
+        tp1 = max(take_profits) if side == "short" else min(take_profits)
     if side == "short":
         if tp1 and price <= tp1:
             return f"price {price} already at/below TP1 {tp1}"
@@ -57,6 +68,71 @@ def entry_chase_reason(side: str, price: float, entry_low: Optional[float],
     if entry_high and price > entry_high * (1 + max_pct / 100):
         return f"{(price / entry_high - 1) * 100:.1f}% above the entry zone (max {max_pct}%)"
     return None
+
+
+def signal_zone(signal) -> tuple:
+    """(low, high) of the signal's entry zone AS WRITTEN in the message.
+
+    Prefers original_entry_* (the zone before any LLM tuning) and falls back to
+    entry_low/high. Either may be None when the signal has no entry.
+    """
+    lo = getattr(signal, "original_entry_low", None)
+    hi = getattr(signal, "original_entry_high", None)
+    if lo is None and hi is None:
+        lo, hi = signal.entry_low, signal.entry_high
+    lo = lo or hi
+    hi = hi or lo
+    if lo is not None and hi is not None and lo > hi:
+        lo, hi = hi, lo
+    return lo, hi
+
+
+def zone_distance_pct(price: float, low: Optional[float], high: Optional[float]) -> float:
+    """How far `price` is outside [low, high], in % of the nearest edge (0 inside)."""
+    if not price or price <= 0 or not low or not high:
+        return 0.0
+    if price > high:
+        return (price / high - 1) * 100
+    if price < low:
+        return (1 - price / low) * 100
+    return 0.0
+
+
+def derive_entry_tuning(signal, live_price: Optional[float], live_pair: Optional[str],
+                        max_pct: float = MAX_TUNED_ENTRY_PCT) -> Optional[str]:
+    """Re-derive `entry_tuned` in code instead of trusting the LLM's flag.
+
+    The LLM reads untrusted channel text, so a crafted message could make it
+    claim entry_tuned=True and bypass the entry-zone gate. A tuned entry is kept
+    only when the LLM proposed it AND the code agrees: the live price (for the
+    SAME pair) is outside the written zone but within `max_pct` of it. Otherwise
+    the entry is restored to the written zone and entry_tuned is False, so the
+    normal zone gate decides. Returns a short note when the claim was overruled.
+    """
+    claimed = bool(getattr(signal, "entry_tuned", False))
+    if not claimed:
+        return None
+    signal.entry_tuned = False
+    lo = getattr(signal, "original_entry_low", None)
+    hi = getattr(signal, "original_entry_high", None)
+    if lo is None and hi is None:
+        # The LLM rewrote the entry but did not report the written zone, so
+        # the tuning cannot be checked. Do not trade it.
+        signal.stale = True
+        return "tuned entry unverifiable (no original zone)"
+    lo, hi = signal_zone(signal)
+    if live_price and live_price > 0 and live_pair and live_pair == signal.pair:
+        dist = zone_distance_pct(live_price, lo, hi)
+        if 0 < dist <= max_pct:
+            signal.entry_low = signal.entry_high = live_price
+            signal.entry_tuned = True
+            return None
+        note = (f"tuning rejected: live {live_price} is "
+                f"{'inside' if dist == 0 else f'{dist:.1f}% outside'} the zone {lo}-{hi}")
+    else:
+        note = "tuning rejected: no live price for this pair"
+    signal.entry_low, signal.entry_high = lo, hi
+    return note
 
 
 def exit_label(reason: str, pos, futures_mode: bool = False) -> str:
@@ -93,7 +169,12 @@ def _fmt_price(value) -> str:
 
 
 def _signal_detail(signal, channel_name: str) -> str:
-    """Standard signal-context block appended to rejection / skip alerts."""
+    """Standard signal-context block appended to rejection / skip alerts.
+
+    Contains untrusted text (channel name, LLM output). It is NOT escaped here:
+    SignalEngine._notify HTML-escapes the whole alert once before sending
+    (Telegram parse_mode=HTML), so escaping here too would double-escape.
+    """
     return (
         f"Entry: {_fmt_price(signal.entry_low)}-{_fmt_price(signal.entry_high)} | "
         f"SL: {_fmt_price(signal.stop_loss)}\n"
@@ -140,8 +221,11 @@ class SignalEngine:
         # Unified trades table: one row per completed trade (Nov 2026 audit).
         self._unified_engine = "signal_futures" if futures_mode else "signal"
         self._unified_db = Path(config.get("unified_db_path", "data/trades.db"))
-        # Paper futures sim charges no fees; spot fills pay the Rust paper taker fee.
-        self._fee_bps = 0.0 if futures_mode else float(config.get("taker_fee_bps", 5))
+        # Taker fee on entry + exit notional. Spot fills pay the Rust paper
+        # taker fee; the futures sim used to charge 0, overstating its P&L. It
+        # now pays the same configured taker fee (default 5 bps) in the P&L it
+        # journals and writes to trades.db.
+        self._fee_bps = float(config.get("taker_fee_bps", 5))
         self._max_tuned_entry_pct = float(config.get("max_tuned_entry_pct", MAX_TUNED_ENTRY_PCT))
         self._leverage = leverage
         # Headless mode: when False, no ChannelListener is created and the engine
@@ -158,10 +242,25 @@ class SignalEngine:
         self._notify_cooldown_seconds = float(config.get("notify_cooldown_seconds", 1800))
         # Persisted message_id dedup: a restart must not re-execute old channel
         # signals (the listener's queue file replays consumed messages on restart).
-        self._seen_signal_ids: set[int] = set()
-        self._seen_signal_ids_path = f"data/seen_signal_ids{state_suffix}.json"
+        # Keys are (channel_id, message_id): Telegram ids are only unique per
+        # channel. _seen_order keeps processing order so pruning drops the
+        # OLDEST keys (pruning an unordered set dropped arbitrary ones).
+        self._seen_signal_ids: set[tuple] = set()
+        self._seen_order: list[tuple] = []
+        # Bare message_ids from the pre-(channel, id) file format. Still
+        # honoured (any channel) so an upgrade never replays old signals.
+        self._legacy_seen_ids: set[int] = set()
+        self._seen_signal_ids_path = f"{STATE_DIR}/seen_signal_ids{state_suffix}.json"
         self._seen_signal_ids_max = 2000
         self._load_seen_signal_ids()
+        # Parse failures (DeepSeek down / bad JSON): the message is NOT marked
+        # seen; it is retried after a delay, up to parse_max_attempts in total.
+        self._parse_attempts: dict[tuple, int] = {}
+        self._parse_retry_queue: list[tuple] = []   # (due_time, msg)
+        self._parse_max_attempts = int(config.get("parse_max_attempts", 3))
+        self._parse_retry_delay = float(config.get("parse_retry_delay_seconds", 30))
+        # A channel message older than this is not traded (audit-logged instead).
+        self._max_message_age_seconds = float(config.get("max_message_age_hours", 6)) * 3600
         # Phase 2: decision-state capture for offline RL (state at each decision).
         self._peak_equity = 0.0
         self._current_connector = None
@@ -178,6 +277,7 @@ class SignalEngine:
                 api_hash=os.environ.get("TELEGRAM_API_HASH", ""),
                 channel_ids=channel_ids,
                 session_name=config.get("session_name", "signal_listener"),
+                max_message_age_seconds=self._max_message_age_seconds,
             )
         else:
             self._listener = None
@@ -186,7 +286,11 @@ class SignalEngine:
             model=config.get("ai_model", "deepseek-chat"),
         )
         self._validator = SignalValidator(config)
-        self._risk = SignalRiskGuard(config)
+        # Daily-loss guard state persisted per engine (suffix-aware, like
+        # signal_positions{suffix}.json) so a restart cannot reset a halt.
+        self._risk = SignalRiskGuard(
+            config, state_path=Path(config.get(
+                "risk_state_path", f"{STATE_DIR}/signal_risk_state{state_suffix}.json")))
         self._position_mgr = SignalPositionManager(config, state_suffix=state_suffix)
         self._journal = SignalJournal(state_suffix=state_suffix)
 
@@ -224,8 +328,24 @@ class SignalEngine:
         return self._process_message(msg, connector)
 
     def manage(self, connector):
-        """Drive a headless engine: run position management once."""
+        """Drive a headless engine: run position management once.
+
+        Also re-tries at most one message whose LLM parse failed earlier (each
+        engine keeps its own retry queue, so this covers headless engines too).
+        """
+        self._process_due_parse_retry(connector)
         return self._manage_positions(connector)
+
+    def _process_due_parse_retry(self, connector):
+        """Re-run the pipeline for ONE parse-failed message whose delay elapsed."""
+        if not self._parse_retry_queue:
+            return
+        now = time.time()
+        for i, (due, msg) in enumerate(self._parse_retry_queue):
+            if due <= now:
+                del self._parse_retry_queue[i]
+                self._process_message(msg, connector)
+                return
 
     def tick(self, connector=None):
         """Called from on_tick(). Processes queued messages and manages positions."""
@@ -243,6 +363,7 @@ class SignalEngine:
                 if msg is None:
                     break
                 self._process_message(msg, connector)
+        self._process_due_parse_retry(connector)
 
         # Manage open positions
         if connector:
@@ -306,13 +427,30 @@ class SignalEngine:
 
         # Skip already-processed signals (survives restarts via the persisted set;
         # edits share the original message_id, so always let them through).
+        # Keyed on (channel_id, message_id): ids are only unique per channel.
         msg_id = msg.get("message_id", 0)
-        if msg_id and not text.startswith("[EDIT]"):
-            if msg_id in self._seen_signal_ids:
-                logger.debug(f"Skipping already-processed signal (msg {msg_id})")
+        key = message_key(msg) if msg_id and not text.startswith("[EDIT]") else None
+        if key is not None and self._is_seen(key):
+            logger.debug(f"Skipping already-processed signal (msg {key})")
+            return
+
+        # Too old to trade (e.g. replayed after a long outage): audit + skip.
+        ts = msg.get("timestamp")
+        if ts is not None and self._max_message_age_seconds > 0:
+            try:
+                age = time.time() - float(ts)
+            except (TypeError, ValueError):
+                age = 0.0
+            if age > self._max_message_age_seconds:
+                logger.info(f"[{channel_name}] Skipping message {key or msg_id}: "
+                            f"{age / 3600:.1f}h old (max {self._max_message_age_seconds / 3600:.1f}h)")
+                self._journal.log_raw_message(
+                    channel_id=msg.get("channel_id", 0), channel_name=channel_name,
+                    message_id=msg_id, text=text, parsed_action="SKIPPED_TOO_OLD",
+                    parsed_pair="", parse_reasoning=f"message {age / 3600:.1f}h old")
+                if key is not None:
+                    self._mark_seen(key)
                 return
-            self._seen_signal_ids.add(msg_id)
-            self._save_seen_signal_ids()
 
         # Pre-scan the message for a ticker and fetch its live price so DeepSeek
         # can judge tunability in the SAME parse call (entry-zone salvage).
@@ -332,6 +470,24 @@ class SignalEngine:
 
         # Parse with GLM (single call — tuning decided here when live_price given)
         signal = self._parser.parse(text, live_price=live_price, live_pair=live_pair)
+
+        # LLM failure: do NOT mark the message seen. Retry it later (bounded),
+        # record a PARSE_ERROR row and alert, instead of silently dropping it.
+        if getattr(signal, "parse_error", False):
+            self._handle_parse_error(msg, key, signal, channel_name)
+            return
+        if key is not None:
+            self._parse_attempts.pop(key, None)
+            self._mark_seen(key)
+
+        # Never trust the LLM's entry_tuned flag: re-derive it in code from the
+        # written zone and the live price (prompt-injection hardening).
+        if signal.action in (SignalAction.OPEN_LONG, SignalAction.OPEN_SHORT):
+            note = derive_entry_tuning(signal, live_price, live_pair, self._max_tuned_entry_pct)
+            if note:
+                logger.info(f"[{channel_name}] {signal.pair}: {note}")
+                signal.parse_reasoning = f"{signal.parse_reasoning} [{note}]".strip()
+
         if signal.action == SignalAction.NOT_A_SIGNAL:
             logger.debug(f"[{channel_name}] Not a signal: {signal.parse_reasoning[:60]}")
         else:
@@ -375,9 +531,7 @@ class SignalEngine:
 
         # Handle UPDATE signals
         if signal.action == SignalAction.UPDATE_SL:
-            if signal.pair and signal.stop_loss:
-                self._position_mgr.update_stop_loss(signal.pair, signal.stop_loss)
-                logger.info(f"Signal SL updated: {signal.pair} → ${signal.stop_loss:,.2f}")
+            self._handle_update_sl(signal, channel_name, connector)
             return
 
         if signal.action == SignalAction.OPEN_SHORT:
@@ -423,6 +577,89 @@ class SignalEngine:
             self._simulate_entry(signal, channel_name)
         else:
             self._execute_entry(signal, channel_name, connector)
+
+    def _handle_parse_error(self, msg: dict, key, signal: ParsedSignal, channel_name: str):
+        """LLM parse failed: log PARSE_ERROR, alert (deduped), retry later.
+
+        The message stays un-seen until it parses or `parse_max_attempts` is
+        used up; then it is marked seen so it cannot loop forever.
+        """
+        attempts = 1
+        if key is not None:
+            attempts = self._parse_attempts.get(key, 0) + 1
+            self._parse_attempts[key] = attempts
+        give_up = key is None or attempts >= self._parse_max_attempts
+        self._journal.log_raw_message(
+            channel_id=msg.get("channel_id", 0), channel_name=channel_name,
+            message_id=msg.get("message_id", 0), text=msg.get("text", ""),
+            parsed_action="PARSE_ERROR", parsed_pair="",
+            parse_reasoning=f"attempt {attempts}/{self._parse_max_attempts}: {signal.parse_reasoning}"[:500],
+        )
+        if give_up:
+            if key is not None:
+                self._parse_attempts.pop(key, None)
+                self._mark_seen(key)
+            logger.error(f"[{channel_name}] Signal parse failed {attempts}x, giving up: {signal.parse_reasoning}")
+            self._notify_dedupe(
+                "parse_error_gave_up",
+                f"⚠️ Signal parse FAILED {attempts}x, message dropped ({channel_name})\n"
+                f"{signal.parse_reasoning[:200]}\nText: {msg.get('text', '')[:200]}",
+            )
+            return
+        logger.warning(f"[{channel_name}] Signal parse failed (attempt {attempts}/"
+                       f"{self._parse_max_attempts}), retrying in {self._parse_retry_delay:.0f}s")
+        self._parse_retry_queue.append((time.time() + self._parse_retry_delay * attempts, msg))
+        self._notify_dedupe(
+            "parse_error",
+            f"⚠️ Signal parse error (LLM), will retry ({channel_name}): "
+            f"{signal.parse_reasoning[:200]}",
+        )
+
+    def _handle_update_sl(self, signal: ParsedSignal, channel_name: str, connector):
+        """Apply a channel stop-loss update only if it is a sane protective stop.
+
+        The new stop must sit on the protective side of the live price (long:
+        below, short: above) and within max_sl_distance_pct of it. Exception: a
+        stop that only TIGHTENS the current one (moves it toward the price, e.g.
+        to break-even after a big run) is accepted even if it is farther than
+        max_sl_distance_pct, because rejecting it would keep the looser stop.
+        Rejections are notified (deduped) and audit-logged; accepted updates are
+        journaled as UPDATE_SL rows.
+        """
+        if not signal.pair or not signal.stop_loss:
+            return
+        new_sl = float(signal.stop_loss)
+        pos = self._position_mgr.get_position(signal.pair)
+        if not pos:
+            logger.info(f"SL update ignored: no open position for {signal.pair}")
+            return
+        side = getattr(pos, "side", "long")
+        price = self._get_current_price(connector, signal.pair)
+        max_pct = float(self._config.get("max_sl_distance_pct", 5.0))
+        reason = None
+        if price <= 0:
+            reason = "no live price"
+        elif side == "short" and new_sl <= price:
+            reason = f"short stop {new_sl} is not above price {price}"
+        elif side != "short" and new_sl >= price:
+            reason = f"long stop {new_sl} is not below price {price}"
+        else:
+            dist = abs(new_sl - price) / price * 100
+            tightens = (new_sl < pos.stop_loss) if side == "short" else (new_sl > pos.stop_loss)
+            if dist > max_pct and not tightens:
+                reason = f"stop {new_sl} is {dist:.1f}% from price {price} (max {max_pct}%)"
+        if reason:
+            logger.warning(f"SL update rejected for {signal.pair}: {reason}")
+            self._notify_dedupe(f"sl_update_rejected:{signal.pair}",
+                                f"🚫 SL update rejected: {signal.pair} → {_fmt_price(new_sl)} — {reason}\n"
+                                f"Channel: {channel_name}")
+            self._log_audit_trade(signal, channel_name, "rejected_update_sl", price, reason)
+            return
+        old_sl = pos.stop_loss
+        self._position_mgr.update_stop_loss(signal.pair, new_sl)
+        logger.info(f"Signal SL updated: {signal.pair} {old_sl} → {new_sl}")
+        self._log_audit_trade(signal, channel_name, "UPDATE_SL", price, f"sl {old_sl} -> {new_sl}")
+        self._notify(f"SL updated by channel: {signal.pair} {_fmt_price(old_sl)} → {_fmt_price(new_sl)}")
 
     def _simulate_entry(self, signal: ParsedSignal, channel_name: str):
         """Paper trade: log the signal as if we entered."""
@@ -513,7 +750,10 @@ class SignalEngine:
                 return
 
         if signal.entry_tuned:
-            chase = entry_chase_reason("long", current_price, entry_low, entry_high,
+            # Measure the chase against the zone AS WRITTEN (a tuned entry was
+            # moved to the parse-time price, so measuring against it is ~0%).
+            zone_low, zone_high = signal_zone(signal)
+            chase = entry_chase_reason("long", current_price, zone_low, zone_high,
                                        signal.take_profits, self._max_tuned_entry_pct)
             if chase:
                 logger.info(f"Signal skipped — tuned entry chases the move: {signal.pair} {chase}")
@@ -615,6 +855,8 @@ class SignalEngine:
             return
         side = "short" if signal.action.value == "OPEN_SHORT" else "long"
         sym = signal.pair or ""
+        # TP1 must be the NEAREST target for the side (descending for shorts).
+        signal.take_profits = order_take_profits(side, signal.take_profits)
         entry = signal.entry_high or signal.entry_low
         if not entry:
             self._notify_dedupe(f"no_entry:{sym}", f"🚫 Futures reject (no entry): {sym}\n"
@@ -632,14 +874,34 @@ class SignalEngine:
             self._notify_dedupe("max_positions", "🚫 Futures skip (max positions reached)")
             self._log_audit_trade(signal, channel_name, "skipped_max_positions", entry, "max_positions")
             return
+        # The position is booked at the LIVE price (a paper market fill), not
+        # the signal's quoted entry, so P&L reflects where we actually got in.
         live = self._get_current_price(None, sym)
-        chase = entry_chase_reason(side, live, signal.entry_low, signal.entry_high,
+        if not live or live <= 0:
+            logger.warning(f"Futures signal skipped — no live price for {sym}")
+            self._notify_dedupe(f"no_price:{sym}", f"🚫 Futures skip (no live price): {sym}\n"
+                                + _signal_detail(signal, channel_name))
+            self._log_audit_trade(signal, channel_name, "skipped_no_price", 0, "no_live_price")
+            return
+        zone_low, zone_high = signal_zone(signal)
+        chase = entry_chase_reason(side, live, zone_low, zone_high,
                                    signal.take_profits, self._max_tuned_entry_pct)
         if chase:
             logger.info(f"Futures signal skipped — entry chases the move: {sym} {chase}")
             self._notify_dedupe(f"chase:{sym}", f"🚫 Futures skip (entry chases the move): {sym} — {chase}\n"
                                 + _signal_detail(signal, channel_name))
             self._log_audit_trade(signal, channel_name, "skipped_chase", live, chase)
+            return
+        # Either side: a fill far from the zone (also AGAINST the signal, which
+        # entry_chase_reason does not check) is a different trade than signalled.
+        off_zone = zone_distance_pct(live, zone_low, zone_high)
+        if off_zone > self._max_tuned_entry_pct:
+            reason = (f"live {live} is {off_zone:.1f}% outside the entry zone "
+                      f"{zone_low}-{zone_high} (max {self._max_tuned_entry_pct}%)")
+            logger.info(f"Futures signal skipped — {sym} {reason}")
+            self._notify_dedupe(f"off_zone:{sym}", f"🚫 Futures skip (price off the entry zone): {sym} — {reason}\n"
+                                + _signal_detail(signal, channel_name))
+            self._log_audit_trade(signal, channel_name, "skipped_off_zone", live, reason)
             return
         try:
             usdt_notional = self._risk.get_budget_for_trade(
@@ -649,7 +911,7 @@ class SignalEngine:
                 f"🚫 Futures reject (liquidation buffer): {sym} — {e}\n"
                 + _signal_detail(signal, channel_name))
             self._log_audit_trade(signal, channel_name, "rejected_liquidation", 0, str(e)); return
-        qty = (usdt_notional / entry) if entry else 0.0
+        qty = usdt_notional / live
         if usdt_notional <= 0 or qty <= 0:
             self._notify_dedupe(f"no_budget:{sym}", f"🚫 Futures skip (no budget): {sym}"); return
         risk_block = self._risk.block_reason()
@@ -659,7 +921,7 @@ class SignalEngine:
                 f"🚫 Futures blocked (risk re-check): {sym}\n"
                 f"Reason: {risk_block}\n" + _signal_detail(signal, channel_name),
             )
-            self._log_audit_trade(signal, channel_name, "blocked_risk_preorder", entry, risk_block)
+            self._log_audit_trade(signal, channel_name, "blocked_risk_preorder", live, risk_block)
             return
         try:
             self._futures_connector.set_leverage(sym, self._leverage)
@@ -668,7 +930,7 @@ class SignalEngine:
         except Exception as e:
             self._notify_dedupe(f"futures_open_err:{sym}",
                 f"🚫 Futures open FAILED: {sym} — {e}\n" + _signal_detail(signal, channel_name)); return
-        self._position_mgr.open_position(symbol=sym, entry_price=entry, amount=qty,
+        self._position_mgr.open_position(symbol=sym, entry_price=live, amount=qty,
             stop_loss=signal.stop_loss, take_profits=signal.take_profits,
             signal_confidence=signal.confidence.value, raw_message=signal.raw_message,
             channel_name=channel_name, side=side)
@@ -677,7 +939,7 @@ class SignalEngine:
         # position existed only in signal_positions_futures.json until it closed.
         # P&L readers and the Rust backfill read CLOSE_* rows only, so this row
         # never counts as a trade or adds P&L.
-        self._log_audit_trade(signal, channel_name, f"OPEN_{side.upper()}", entry,
+        self._log_audit_trade(signal, channel_name, f"OPEN_{side.upper()}", live,
                               "futures_entry", quantity=qty)
         self._notify(f"[FUTURES {self._leverage}x] Opened {side.upper()} {sym} "
                      f"~${usdt_notional:.0f} (orderId {ack.get('orderId','?') if isinstance(ack, dict) else '?'})")
@@ -710,7 +972,7 @@ class SignalEngine:
                 self._risk.record_trade_closed(tp1_pnl)
                 self._position_mgr.update_stop_loss(pos.symbol, pos.entry_price)
                 self._notify(f"[{'AUDIT' if self._audit_mode else 'LIVE'}] TP1 hit: {pos.symbol} @ ${pos.take_profits[0]:,.2f}, SL → breakeven")
-                self._log_position_trade(pos, pos.take_profits[0], "tp1")
+                self._log_position_trade(pos, pos.take_profits[0], "tp1", slice_pnl=tp1_pnl)
 
             # TP2 hit
             if not pos.tp2_hit and len(pos.take_profits) >= 2 and current_price >= pos.take_profits[1]:
@@ -722,7 +984,7 @@ class SignalEngine:
                 self._risk.record_trade_closed(tp2_pnl)
                 self._position_mgr.update_stop_loss(pos.symbol, pos.take_profits[0])
                 self._notify(f"[{'AUDIT' if self._audit_mode else 'LIVE'}] TP2 hit: {pos.symbol} @ ${pos.take_profits[1]:,.2f}")
-                self._log_position_trade(pos, pos.take_profits[1], "tp2")
+                self._log_position_trade(pos, pos.take_profits[1], "tp2", slice_pnl=tp2_pnl)
 
             # TP3 hit
             if not pos.tp3_hit and len(pos.take_profits) >= 3 and current_price >= pos.take_profits[2]:
@@ -745,7 +1007,9 @@ class SignalEngine:
             if price <= 0:
                 continue
             side = getattr(pos, "side", "long")
-            tps = pos.take_profits
+            # Nearest target first for the side. Also repairs shorts persisted
+            # before the fix with an ascending (reversed) ladder.
+            tps = order_take_profits(side, pos.take_profits)
             if not self._futures_connector:
                 continue
 
@@ -758,8 +1022,9 @@ class SignalEngine:
                 except Exception as e:
                     logger.error(f"Futures reduce-only close failed {pos.symbol}: {e}")
                     return False
-                _, pnl_slice = self._position_mgr.partial_close(pos.symbol, pct, price, reason)
-                self._record_close(pos, price, reason, pnl_slice)
+                closed_qty, pnl_slice = self._position_mgr.partial_close(pos.symbol, pct, price, reason)
+                # (0, 0) means the tracker had already closed it (another thread).
+                self._record_close(pos, price, reason, pnl_slice if closed_qty > 0 else None)
                 return True
 
             def close_full(reason):
@@ -805,7 +1070,15 @@ class SignalEngine:
         if not pos:
             return
 
-        close_price = signal.entry_low or pos.entry_price
+        # Book the LIVE market price. The old `signal.entry_low or entry_price`
+        # used a number the LLM pulled from the message text (or ~$0 P&L).
+        close_price = self._get_current_price(self._current_connector, signal.pair)
+        if not close_price or close_price <= 0:
+            logger.warning(f"Trader close for {signal.pair}: no live price — tracker NOT updated")
+            self._notify_dedupe(f"close_no_price:{signal.pair}",
+                                f"🚫 Trader close NOT executed (no live price): {signal.pair}\n"
+                                f"Channel: {channel_name}")
+            return
         if not self._audit_mode and not self._execute_close(pos, close_price, "trader_close"):
             logger.warning(f"Trader close FAILED for {signal.pair} — tracker NOT updated")
             return
@@ -898,10 +1171,11 @@ class SignalEngine:
         logger.info(f"Default SL set for {signal.pair}: ${default_sl:,.4f} "
                      f"(ATR={atr:.4f} × {multiplier}, entry=${entry:,.4f})")
         self._notify(
-            f"📐 <b>Default SL</b>: {signal.pair}\n"
+            f"📐 <b>Default SL</b>: {html.escape(str(signal.pair), quote=False)}\n"
             f"Entry: ${entry:,.4f} (market)\n"
             f"SL: ${default_sl:,.4f} (ATR×{multiplier})\n"
-            f"Distance: {(entry - default_sl) / entry * 100:.1f}%"
+            f"Distance: {(entry - default_sl) / entry * 100:.1f}%",
+            html_safe=True,
         )
 
     def _fetch_atr(self, pair: str) -> float:
@@ -1051,7 +1325,23 @@ class SignalEngine:
         open because the order failed).
 
         amount: slice to sell; defaults to the full remaining position.
+
+        Futures mode closes through the futures connector's reduce-only close
+        (as _manage_futures_positions does). It used to fall through to
+        _sell_fn, which sends a SPOT sell to the Rust engine, so trader/manual
+        closes of a futures position (incl. shorts) hit the wrong venue.
         """
+        if self._futures_mode:
+            qty = amount if amount is not None else pos.remaining_amount
+            if not self._futures_connector or qty <= 0:
+                return False
+            try:
+                self._futures_connector.close(pos.symbol, getattr(pos, "side", "long"), qty)
+                logger.info(f"Futures close placed: {pos.symbol} {qty} @ ~{price} ({reason})")
+                return True
+            except Exception as e:
+                logger.error(f"Futures close failed for {pos.symbol}: {e}")
+                return False
         if not self._sell_fn or pos.remaining_amount <= 0:
             return False
 
@@ -1093,17 +1383,57 @@ class SignalEngine:
             logger.warning(f"Failed to refresh pairs: {e}")
 
     def _record_close(self, pos: SignalPosition, price: float, reason: str, pnl: Optional[float]):
-        """Record a close in the journal; a COMPLETED trade also goes to trades.db."""
-        if pnl is not None:
-            self._risk.record_trade_closed(pnl)
+        """Record a close in the journal; a COMPLETED trade also goes to trades.db.
+
+        `pnl` is the slice P&L for a partial (tp1/tp2) and the cumulative trade
+        P&L for a final close. None means the tracker refused the close because
+        another thread already closed the position: nothing is recorded then,
+        or the trade would be journaled (and counted) twice.
+        """
+        if pnl is None:
+            logger.warning(f"Close of {pos.symbol} ({reason}) not recorded: position already closed")
+            return
+        is_final = bool(getattr(pos, "is_closed", False))
+        # The tracker stashes the slice it just closed (qty + gross P&L). Pop
+        # it so a stale value can never be reused by a later call.
+        slice_qty = pos.__dict__.pop("last_slice_qty", None)
+        slice_gross = pos.__dict__.pop("last_slice_pnl", None)
+        if slice_gross is None:
+            slice_gross = pnl   # no stash (e.g. a mocked tracker): best effort
+        # Futures P&L is net of the taker fee on open + close notional. Spot
+        # journal rows stay gross as before (trades.db gets the fee there).
+        slice_fee = 0.0
+        if self._futures_mode and slice_qty:
+            slice_fee = self._slice_fee(pos, price, slice_qty)
+        # Daily-loss guard: add exactly the slice realised now (a final close
+        # used to add the cumulative total on top of the TP slices).
+        self._risk.record_trade_closed(slice_gross - slice_fee)
         reason = exit_label(reason, pos, self._futures_mode)
-        self._log_position_trade(pos, price, reason)
-        if getattr(pos, "is_closed", False):
+        if is_final:
+            journal_pnl = pos.realized_pnl - self._trade_fees(pos)
+        else:
+            journal_pnl = slice_gross - slice_fee
+        self._log_position_trade(pos, price, reason, slice_pnl=journal_pnl,
+                                 cumulative_pnl=journal_pnl if is_final else None)
+        if is_final:
             self._write_unified_trade(pos, price, reason)
         self._notify(
             f"[{'AUDIT' if self._audit_mode else 'LIVE'}] Closed: {pos.symbol} "
-            f"({reason}) @ ${price:,.2f}, PnL: ${pnl or 0:.2f}"
+            f"({reason}) @ ${price:,.2f}, PnL: ${journal_pnl:.2f}"
         )
+
+    def _slice_fee(self, pos: SignalPosition, price: float, qty: float) -> float:
+        """Taker fee on one closed slice: its share of the entry notional plus
+        its exit notional."""
+        return (abs(pos.entry_price * qty) + abs(price * qty)) * self._fee_bps / 1e4
+
+    def _trade_fees(self, pos: SignalPosition) -> float:
+        """Total taker fees of a whole futures trade (0 for spot journal rows,
+        whose fee is charged only in trades.db as before)."""
+        if not self._futures_mode:
+            return 0.0
+        return estimate_fees(getattr(pos, "side", "long"), pos.entry_price, pos.amount,
+                             float(pos.realized_pnl), self._fee_bps)
 
     def _log_audit_trade(self, signal: ParsedSignal, channel_name: str,
                          action: str, price: float, reason: str, quantity: float = 0):
@@ -1131,7 +1461,23 @@ class SignalEngine:
         # signal tick. (#1 of the concurrency audit.)
         _CAPTURE_POOL.submit(self._capture_decision_state, signal, channel_name, action, ts)
 
-    def _log_position_trade(self, pos: SignalPosition, price: float, reason: str):
+    def _log_position_trade(self, pos: SignalPosition, price: float, reason: str,
+                            slice_pnl: Optional[float] = None,
+                            cumulative_pnl: Optional[float] = None):
+        """Journal a CLOSE_<reason> row.
+
+        CLOSE_tp1 / CLOSE_tp2 rows hold that SLICE's P&L (they used to hold the
+        running total, so a CLOSE_tp2 row double-counted TP1). Every other
+        (final) row holds the CUMULATIVE trade P&L. signal_journal's
+        _REALISED_ROWS / _FINAL_ROW and the Rust backfill (final rows only)
+        rely on exactly this split.
+        """
+        if reason in ("tp1", "tp2") and slice_pnl is not None:
+            row_pnl = slice_pnl
+        elif cumulative_pnl is not None:
+            row_pnl = cumulative_pnl
+        else:
+            row_pnl = pos.realized_pnl
         self._journal.log_trade(SignalTrade(
             timestamp=datetime.now(timezone.utc).isoformat(),
             symbol=pos.symbol,
@@ -1140,7 +1486,7 @@ class SignalEngine:
             entry_price=pos.entry_price,
             current_price=price,
             quantity=pos.amount,
-            realized_pnl=pos.realized_pnl,
+            realized_pnl=row_pnl,
             exit_reason=reason,
             signal_confidence=pos.signal_confidence,
             stop_loss=pos.stop_loss,
@@ -1174,8 +1520,17 @@ class SignalEngine:
             db_path=self._unified_db,
         )
 
-    def _notify(self, message: str):
-        """Send Telegram notification."""
+    def _notify(self, message: str, html_safe: bool = False):
+        """Send Telegram notification.
+
+        The sender uses parse_mode=HTML, and alerts embed untrusted text
+        (channel names, raw message text, LLM reasoning, exception strings).
+        Unescaped '<' / '&' made Telegram reject the alert or let channel text
+        inject markup, so every message is HTML-escaped here unless the caller
+        built it with already-escaped parts (html_safe=True).
+        """
+        if not html_safe:
+            message = html.escape(message, quote=False)
         if self._telegram_send:
             try:
                 self._telegram_send(message)
@@ -1196,21 +1551,63 @@ class SignalEngine:
         self._notify_cooldowns[key] = now
         self._notify(message)
 
+    def _is_seen(self, key: tuple) -> bool:
+        """True if (channel_id, message_id) was already processed. A bare id
+        from the old file format matches any channel."""
+        return key in self._seen_signal_ids or key[1] in self._legacy_seen_ids
+
+    def _mark_seen(self, key: tuple):
+        if key in self._seen_signal_ids:
+            return
+        self._seen_signal_ids.add(key)
+        self._seen_order.append(key)
+        self._save_seen_signal_ids()
+
     def _load_seen_signal_ids(self):
-        """Load persisted seen message_ids so restarts skip already-traded signals."""
+        """Load persisted seen keys so restarts skip already-traded signals.
+
+        Current format: {"version": 2, "seen": [[channel_id, message_id], ...]
+        oldest first, "legacy": [ids]}. The old format, a bare list of
+        message_ids, is still read: those ids go to _legacy_seen_ids.
+        """
+        self._seen_signal_ids, self._seen_order, self._legacy_seen_ids = set(), [], set()
         try:
             with open(self._seen_signal_ids_path) as f:
-                ids = json.load(f)
-            self._seen_signal_ids = {int(i) for i in ids if isinstance(i, (int, float))}
+                data = json.load(f)
         except (FileNotFoundError, json.JSONDecodeError, OSError):
-            self._seen_signal_ids = set()
+            return
+        if isinstance(data, list):     # old format: [message_id, ...]
+            self._legacy_seen_ids = {int(i) for i in data if isinstance(i, (int, float))}
+            return
+        if not isinstance(data, dict):
+            return
+        for item in data.get("seen", []):
+            try:
+                key = (int(item[0]), int(item[1]))
+            except (TypeError, ValueError, IndexError):
+                continue
+            if key not in self._seen_signal_ids:
+                self._seen_signal_ids.add(key)
+                self._seen_order.append(key)
+        self._legacy_seen_ids = {int(i) for i in data.get("legacy", []) if isinstance(i, (int, float))}
 
     def _save_seen_signal_ids(self):
-        """Persist the seen set (bounded) so dedup survives restarts."""
+        """Persist the seen keys (bounded) so dedup survives restarts.
+
+        Pruning keeps the NEWEST keys in processing order. The old code sliced
+        list(set), which keeps an arbitrary subset and could forget a recent id.
+        """
         try:
-            if len(self._seen_signal_ids) > self._seen_signal_ids_max:
-                self._seen_signal_ids = set(list(self._seen_signal_ids)[-self._seen_signal_ids_max:])
+            if len(self._seen_order) > self._seen_signal_ids_max:
+                self._seen_order = self._seen_order[-self._seen_signal_ids_max:]
+                self._seen_signal_ids = set(self._seen_order)
+            if len(self._legacy_seen_ids) > self._seen_signal_ids_max:
+                # Legacy ids have no order; the largest ids are the newest.
+                self._legacy_seen_ids = set(sorted(self._legacy_seen_ids)[-self._seen_signal_ids_max:])
+            Path(self._seen_signal_ids_path).parent.mkdir(parents=True, exist_ok=True)
             with open(self._seen_signal_ids_path, "w") as f:
-                json.dump(sorted(self._seen_signal_ids), f)
+                json.dump({"version": 2,
+                           "seen": [list(k) for k in self._seen_order],
+                           "legacy": sorted(self._legacy_seen_ids)}, f)
         except OSError as e:
             logger.warning(f"Could not persist seen signal ids: {e}")

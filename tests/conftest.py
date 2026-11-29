@@ -26,3 +26,21 @@ if not _RL_STACK_AVAILABLE:
 def pytest_configure(config):
     config.addinivalue_line(
         "markers", "real_streams: use the real engine-pairs lookup in signal-order tests")
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _isolate_signal_engine_state(tmp_path, monkeypatch):
+    """Point SignalEngine's small state files (seen message keys, persisted
+    daily-loss guard) at a per-test temp dir. Without this, every test that
+    builds a SignalEngine would read/write data/ in the repo and leak state
+    (e.g. trades_today or a halt) into later tests."""
+    try:
+        import src.signals.signal_engine as se
+    except Exception:
+        yield
+        return
+    monkeypatch.setattr(se, "STATE_DIR", str(tmp_path / "signal_state"))
+    yield

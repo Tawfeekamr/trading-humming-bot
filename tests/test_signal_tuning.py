@@ -95,9 +95,12 @@ class TestValidatorTunedSl:
 
     def test_tuned_signal_keeps_wide_sl(self):
         # entry 0.50, SL 0.40 → 20% distance (>5% max). Tuned → keep SL.
+        # The written zone 0.49 puts the tuned entry 2% above it, so the tuning
+        # is verified in code (the LLM flag alone is no longer trusted).
         sig = ParsedSignal(action=SignalAction.OPEN_LONG, pair="AERO-USDT",
                            entry_low=0.50, entry_high=0.50, stop_loss=0.40,
-                           take_profits=[0.60], quality_score=8, entry_tuned=True)
+                           take_profits=[0.60], quality_score=8, entry_tuned=True,
+                           original_entry_low=0.49, original_entry_high=0.49)
         SignalValidator(self._cfg()).validate(sig)
         assert sig.stop_loss == 0.40, "tuned signal must keep original SL"
 

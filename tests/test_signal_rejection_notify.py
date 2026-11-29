@@ -309,5 +309,6 @@ class TestMessageIdDedup:
         eng._validator.validate = lambda sig: (True, "ok")
         msg = {"text": "sig", "channel_name": "c", "message_id": 7777}
         eng._process_message(msg, None)
-        assert 7777 in eng._seen_signal_ids
+        # Keyed on (channel_id, message_id); this message has no channel_id -> 0.
+        assert (0, 7777) in eng._seen_signal_ids
         assert os.path.exists(eng._seen_signal_ids_path), "seen set must persist"

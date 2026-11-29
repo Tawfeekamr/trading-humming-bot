@@ -21,6 +21,31 @@ class SignalValidator:
         self._allow_shorts = config.get("allow_shorts", False)
         self._available_pairs = available_pairs or set()
         self._blacklisted_pairs = set(config.get("blacklisted_pairs", []))
+        self._max_tuned_entry_pct = float(config.get("max_tuned_entry_pct", 3.0))
+
+    def _tuning_verified(self, signal: ParsedSignal, entry: float) -> bool:
+        """entry_tuned is honoured only if the numbers back it up.
+
+        The flag originates from the LLM, which reads untrusted channel text.
+        The engine re-derives it from the live price; this is the same check on
+        the signal itself: the tuned entry must lie OUTSIDE the zone as written
+        (original_entry_*) but within max_tuned_entry_pct of it.
+        """
+        if not getattr(signal, "entry_tuned", False):
+            return False
+        lo = getattr(signal, "original_entry_low", None)
+        hi = getattr(signal, "original_entry_high", None)
+        lo, hi = (lo or hi), (hi or lo)
+        if not lo or not hi or not entry:
+            return False
+        lo, hi = min(lo, hi), max(lo, hi)
+        if entry > hi:
+            dist = (entry / hi - 1) * 100
+        elif entry < lo:
+            dist = (1 - entry / lo) * 100
+        else:
+            return False
+        return dist <= self._max_tuned_entry_pct
 
     def set_available_pairs(self, pairs: set[str]):
         self._available_pairs = pairs
@@ -92,7 +117,8 @@ class SignalValidator:
         # Tuned signals keep their original SL — DeepSeek already vetted the
         # tuned entry's validity and $-risk-per-trade is held constant by
         # position sizing (larger entry→SL distance → smaller size).
-        if sl_distance > self._max_sl_distance_pct and not getattr(signal, "entry_tuned", False):
+        tuned = self._tuning_verified(signal, entry)
+        if sl_distance > self._max_sl_distance_pct and not tuned:
             if is_short:
                 new_sl = round(entry * (1 + self._max_sl_distance_pct / 100), 6)
             else:
