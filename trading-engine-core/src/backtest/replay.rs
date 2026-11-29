@@ -35,7 +35,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::capital::CapitalManager;
 use crate::config::GridConfig;
-use crate::connector::types::OrderBook;
+use crate::connector::types::{Fill, OrderBook};
+use crate::models::order::OrderSide;
 use crate::models::bar::Bar;
 use crate::notifications::TelegramBot;
 use crate::strategy::grid::GridStrategy;
@@ -328,6 +329,24 @@ fn build_capital(rc: &ReplayConfig) -> CapitalManager {
 /// `on_tick` does NOT re-emit — submitting them here is the only way they
 /// reach the resting book. Grid/Trend/MR return empty, so this is a no-op for
 /// them.
+/// Spot-book rule applied to every replay fill: a SELL can't exceed the base
+/// held. Returns the (possibly reduced) fill, or None when nothing is held.
+/// Buys and non-spot runs pass through unchanged. Fee scales with quantity.
+pub(crate) fn spot_clamp(f: Fill, inventory_qty: f64, spot_only: bool) -> Option<Fill> {
+    if !spot_only || f.side != OrderSide::Sell {
+        return Some(f);
+    }
+    let held = inventory_qty.max(0.0);
+    if held <= 1e-12 {
+        return None;
+    }
+    if f.quantity <= held {
+        return Some(f);
+    }
+    let scale = held / f.quantity;
+    Some(Fill { quantity: held, fee: f.fee * scale, ..f })
+}
+
 pub async fn run_loop(
     strategy: &mut dyn Strategy,
     sim: &mut FillSim,
@@ -341,6 +360,13 @@ pub async fn run_loop(
 ) -> anyhow::Result<RunResult> {
     let mut equity_curve = Vec::with_capacity(bars.len());
     let mut fills_buf = Vec::new();
+    // Spot unless a perp source is attached (attached only for trend with
+    // trade_shorts). On spot, a sell can only fill up to the coins held — the
+    // live paper exchange clamps ("sell clamped to held base") or rejects
+    // ("NAKED SELL rejected"). Without this the replay let grid sells open
+    // SHORTS, which in the 2025-26 decline produced fictional profits (+71% on
+    // ETH while ETH fell 59%).
+    let spot_only = perp.is_none();
 
     for (i, bar) in bars.iter().enumerate() {
         // Capital allocator sees this bar's closing equity before strategy runs.
@@ -371,6 +397,7 @@ pub async fn run_loop(
         // fills at bar.close). Errors still propagate via `?`.
         let mut on_fill_orders = Vec::new();
         for f in fills_buf.drain(..) {
+            let Some(f) = spot_clamp(f, port.inventory_qty, spot_only) else { continue };
             on_fill_orders.extend(strategy.on_fill(&f).await?);
             port.apply_fill(&f);
         }
@@ -395,6 +422,7 @@ pub async fn run_loop(
         // Same capture-and-submit as site 1 — see comment there for rationale.
         let mut on_fill_orders = Vec::new();
         for f in fills_buf.drain(..) {
+            let Some(f) = spot_clamp(f, port.inventory_qty, spot_only) else { continue };
             on_fill_orders.extend(strategy.on_fill(&f).await?);
             port.apply_fill(&f);
         }
@@ -540,5 +568,37 @@ mod regime_timeline_tests {
         assert_eq!(tl.get("ETHUSDT", 1_700_000_001_000_000), Some((0, 0.8)));
         // μs query before the label → None.
         assert_eq!(tl.get("ETHUSDT", 1_699_999_000_000_000), None);
+    }
+}
+
+#[cfg(test)]
+mod spot_clamp_tests {
+    use super::*;
+
+    fn sell(q: f64) -> Fill {
+        Fill { fill_id: "f".into(), order_id: "o".into(), client_order_id: None, symbol: "ETHUSDT".into(),
+               side: OrderSide::Sell, price: 100.0, quantity: q, fee: q * 0.02, timestamp: 0 }
+    }
+
+    #[test]
+    fn spot_sell_with_nothing_held_is_dropped() {
+        assert!(spot_clamp(sell(1.0), 0.0, true).is_none());
+        assert!(spot_clamp(sell(1.0), -3.0, true).is_none());
+    }
+
+    #[test]
+    fn spot_sell_is_clamped_to_holdings_and_fee_scales() {
+        let f = spot_clamp(sell(4.0), 1.0, true).unwrap();
+        assert_eq!(f.quantity, 1.0);
+        assert!((f.fee - 0.02).abs() < 1e-12);
+        assert_eq!(spot_clamp(sell(0.5), 1.0, true).unwrap().quantity, 0.5);
+    }
+
+    #[test]
+    fn buys_and_short_enabled_runs_pass_through() {
+        let mut b = sell(2.0);
+        b.side = OrderSide::Buy;
+        assert_eq!(spot_clamp(b, 0.0, true).unwrap().quantity, 2.0);
+        assert_eq!(spot_clamp(sell(2.0), 0.0, false).unwrap().quantity, 2.0);
     }
 }

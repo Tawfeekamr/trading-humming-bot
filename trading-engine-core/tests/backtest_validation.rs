@@ -43,7 +43,13 @@ async fn run_validation_produces_three_metric_sets_and_gap() {
     // tautologies above cannot detect.
     assert!(rep.full.total_trades >= rep.is_metrics.total_trades);
     assert!(rep.full.total_trades >= rep.oos.total_trades);
-    assert_ne!(rep.is_metrics.total_trades, rep.oos.total_trades);
+    // The IS and OOS slices start/end at different prices on this sawtooth
+    // (IS 100 → 103.5, OOS 100 → 101.5), so their buy-and-hold returns differ
+    // unless the slicing collapsed. (Trade counts used to differ only because
+    // the replay let grid sells open shorts; with the spot-sell clamp each
+    // slice makes the same single round trip.)
+    assert!((rep.is_metrics.hodl_return_pct - rep.oos.hodl_return_pct).abs() > 1e-9,
+        "IS and OOS slices must cover different bars");
 }
 
 #[test]
