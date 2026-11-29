@@ -17,6 +17,10 @@ pub fn parse_kline_csv(bytes: &[u8]) -> Result<Vec<Bar>> {
         if rec.is_empty() { continue; }
         let ts: i64 = rec[0].parse()
             .with_context(|| format!("bad open_time: {}", &rec[0]))?;
+        // binance.vision switched to MICROSECOND timestamps in 2025; normalise
+        // to ms so every bar shares one unit (mixed units broke new-bar
+        // detection, 8-hour funding steps and hold-time durations).
+        let ts = if ts > 100_000_000_000_000 { ts / 1000 } else { ts };
         let open: f64  = rec[1].parse()?;
         let high: f64  = rec[2].parse()?;
         let low: f64   = rec[3].parse()?;
@@ -78,3 +82,15 @@ pub fn load_bars(symbol: &str, start: NaiveDate, end: NaiveDate) -> Result<Vec<B
     all.dedup_by_key(|b| b.timestamp);
     Ok(all)
 }
+
+#[cfg(test)]
+mod unit_tests {
+    #[test]
+    fn microsecond_timestamps_are_normalised_to_ms() {
+        let ms = super::parse_kline_csv(b"1735603200000,1,2,0.5,1.5,10,1735606799999,15,3,5,7,0\n").unwrap();
+        let us = super::parse_kline_csv(b"1735603200000000,1,2,0.5,1.5,10,1735606799999999,15,3,5,7,0\n").unwrap();
+        assert_eq!(ms[0].timestamp, 1_735_603_200_000);
+        assert_eq!(us[0].timestamp, 1_735_603_200_000);
+    }
+}
+

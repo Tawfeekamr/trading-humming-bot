@@ -216,7 +216,7 @@ async fn main() -> anyhow::Result<()> {
         funding_rate: None,
         swing: cfg.swing.clone(),
         mean_reversion: cfg.mean_reversion.clone(),
-        regime,
+        regime, max_exposure_pct: cfg.risk.max_exposure_pct,
     };
 
     // ---- Run + report ----

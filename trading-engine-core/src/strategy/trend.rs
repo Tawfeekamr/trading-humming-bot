@@ -152,6 +152,8 @@ const PENDING_ENTRY_TIMEOUT_MS: i64 = 60_000;
 pub struct TrendStrategy {
     pair: String,
     config: TrendConfig,
+    /// Directory for the open-position file (live: "data").
+    state_dir: String,
     // Direction indicators
     ema_fast: Ema,
     ema_slow: Ema,
@@ -238,12 +240,20 @@ pub struct TrendStrategy {
 
 impl TrendStrategy {
     pub fn new(pair: &str, config: &TrendConfig, telegram: TelegramBot) -> Self {
+        Self::new_with_state_dir(pair, config, telegram, "data")
+    }
+
+    /// Like `new`, but the open-position file lives in `state_dir`. The replay
+    /// uses a temp dir per run: with the fixed `data/` path, validation and
+    /// sweep runs in one process inherited each other's open positions.
+    pub fn new_with_state_dir(pair: &str, config: &TrendConfig, telegram: TelegramBot, state_dir: &str) -> Self {
         let capital = config.capital;
         let mut me = Self {
             pair: pair.to_string(),
             // Clone the whole config: the old field-by-field copy silently
             // dropped any key not listed (how max_positions went unread).
             config: config.clone(),
+            state_dir: state_dir.to_string(),
             ema_fast: Ema::new(config.ema_fast),
             ema_slow: Ema::new(config.ema_slow),
             adx: Adx::new(14),
@@ -553,12 +563,12 @@ impl TrendStrategy {
 
     pub fn position(&self) -> Option<&TrendPosition> { self.position.as_ref() }
 
-    fn position_file_path(pair: &str) -> std::path::PathBuf {
-        std::path::PathBuf::from(format!("data/{}_trend_position.json", pair.replace("-", "_")))
+    fn position_file_path(&self) -> std::path::PathBuf {
+        std::path::PathBuf::from(&self.state_dir).join(format!("{}_trend_position.json", self.pair.replace("-", "_")))
     }
 
     fn save_position(&self) {
-        let path = Self::position_file_path(&self.pair);
+        let path = self.position_file_path();
         if let Some(pos) = &self.position {
             let state = TrendPositionState {
                 position: pos.clone(),
@@ -577,7 +587,7 @@ impl TrendStrategy {
     }
 
     fn load_position(&mut self) {
-        let path = Self::position_file_path(&self.pair);
+        let path = self.position_file_path();
         if !path.exists() { return; }
         match fs::read_to_string(&path) {
             Ok(content) => {

@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::capital::CapitalManager;
 use crate::config::GridConfig;
-use crate::connector::types::{Fill, OrderBook};
+use crate::connector::types::{Fill, OrderBook, OrderRequest};
 use crate::models::order::OrderSide;
 use crate::models::bar::Bar;
 use crate::notifications::TelegramBot;
@@ -88,6 +88,9 @@ fn to_ms(ts: i64) -> i64 {
     if ts > MS_CEILING { ts / 1000 } else { ts }
 }
 
+/// Replay regime labels older than this are treated as missing (live: cache TTL).
+pub const MAX_LABEL_AGE_MS: i64 = 2 * 3_600_000;
+
 /// Per-pair regime label timeline for replay injection. Pairs normalize by
 /// uppercasing and stripping '-', so "ETHUSDT" (backtest symbol) and
 /// "ETH-USDT" (regime-pusher key) resolve to the same timeline.
@@ -126,6 +129,11 @@ impl RegimeTimeline {
         v.iter()
             .rev()
             .find(|(t, _, _)| *t <= q)
+            // Live labels expire (regime cache TTL) and the engine falls back to
+            // the technical gates; hourly replay labels expire after 2 h so a
+            // gap in the label history ungates the same way instead of keeping
+            // the last label forever.
+            .filter(|(t, _, _)| q - *t <= MAX_LABEL_AGE_MS)
             .map(|(_, r, c)| (*r, *c))
     }
 
@@ -187,6 +195,9 @@ pub struct ReplayConfig {
     /// regime label active at bar.timestamp (most-recent at-or-before). None
     /// → regime=None (current back-compat behavior).
     pub regime: Option<RegimeTimeline>,
+    /// risk.max_base_exposure_pct from config (0 = no exposure cap). The replay
+    /// applies the same pre-trade checks as the live engine.
+    pub max_exposure_pct: f64,
 }
 
 #[derive(Debug)]
@@ -251,14 +262,16 @@ pub async fn run_engine_on_bars(
                 rc.bar_hours,
                 None,
                 rc.regime.as_ref(),
+                rc.max_exposure_pct,
             )
             .await?)
         }
         EngineKind::Trend => {
-            let mut trend = crate::strategy::trend::TrendStrategy::new(
+            let mut trend = crate::strategy::trend::TrendStrategy::new_with_state_dir(
                 &rc.symbol,
                 &rc.trend,
                 TelegramBot::disabled(),
+                tmp.path().to_str().unwrap(),
             );
             // Attach a `HistoricalPerpSource` iff shorts are enabled — the
             // trend engine uses it for short-side MTM (`perp_mark`) and
@@ -286,6 +299,7 @@ pub async fn run_engine_on_bars(
                 rc.bar_hours,
                 perp.as_deref(),
                 rc.regime.as_ref(),
+                rc.max_exposure_pct,
             )
             .await?)
         }
@@ -329,6 +343,66 @@ fn build_capital(rc: &ReplayConfig) -> CapitalManager {
 /// `on_tick` does NOT re-emit — submitting them here is the only way they
 /// reach the resting book. Grid/Trend/MR return empty, so this is a no-op for
 /// them.
+/// The bar's price path as (price, timestamp ms): open, then the extreme the
+/// bar most likely visited first (low for an up bar, high for a down bar),
+/// then the other extreme, then close.
+pub(crate) fn bar_path(bar: &Bar) -> [(f64, i64); 4] {
+    let t = bar.timestamp;
+    let (first, second) = if bar.close >= bar.open { (bar.low, bar.high) } else { (bar.high, bar.low) };
+    [(bar.open, t), (first, t + 15 * 60_000), (second, t + 30 * 60_000), (bar.close, t + 59 * 60_000)]
+}
+
+/// Apply fills: spot clamp, tell the strategy, book in the portfolio, and
+/// submit any reactive orders the strategy returns. A sell clamped to nothing
+/// is reported dropped (live: "NAKED SELL rejected").
+async fn apply_fills(
+    strategy: &mut dyn Strategy, sim: &mut FillSim, port: &mut Portfolio,
+    fills: &mut Vec<Fill>, spot_only: bool, px: f64, ts: i64,
+) -> anyhow::Result<()> {
+    let mut reactive_orders = Vec::new();
+    for f in fills.drain(..) {
+        let cid = f.client_order_id.clone();
+        let Some(f) = spot_clamp(f, port.inventory_qty, spot_only) else {
+            if let Some(c) = cid { strategy.on_order_dropped(&c); }
+            continue;
+        };
+        reactive_orders.extend(strategy.on_fill(&f).await?);
+        port.apply_fill(&f);
+    }
+    if !reactive_orders.is_empty() {
+        let mut immediate = Vec::new();
+        sim.submit_at(reactive_orders, px, ts, &mut immediate);
+        // No engine returns Market from on_fill today; refuse a same-tick cascade.
+        debug_assert!(immediate.is_empty(), "on_fill returned a Market order — same-tick cascade not supported");
+    }
+    Ok(())
+}
+
+/// The live engine's pre-trade checks, applied in the replay: order validity,
+/// limit price band, and for buys the cash and exposure limits (counting buys
+/// still resting). Exits (reduce-only) only get the validity check.
+pub(crate) fn replay_pre_trade(
+    req: &OrderRequest, mid: f64, port: &Portfolio, sim: &FillSim,
+    guard: &crate::risk::PositionGuard, limits: &crate::risk::pre_trade::PreTradeLimits,
+) -> Result<(), String> {
+    crate::connector::paper::validate_order(req).map_err(|e| e.to_string())?;
+    if req.reduce_only {
+        return Ok(());
+    }
+    crate::risk::pre_trade::check_price_band(req, Some(mid), limits)?;
+    if req.side == OrderSide::Buy {
+        let px = req.price.filter(|p| *p > 0.0).unwrap_or(mid);
+        let (rest_qty, rest_notional) = sim.resting_buys();
+        let cash = port.cash - rest_notional;
+        let held = port.inventory_qty.max(0.0);
+        let equity = port.equity(mid);
+        if !guard.can_place_order(held + rest_qty, px, cash, req.quantity * px, equity) {
+            return Err("exposure/cash limit".into());
+        }
+    }
+    Ok(())
+}
+
 /// Spot-book rule applied to every replay fill: a SELL can't exceed the base
 /// held. Returns the (possibly reduced) fill, or None when nothing is held.
 /// Buys and non-spot runs pass through unchanged. Fee scales with quantity.
@@ -357,6 +431,7 @@ pub async fn run_loop(
     _bar_hours: f64,
     perp: Option<&HistoricalPerpSource>,
     regime: Option<&RegimeTimeline>,
+    max_exposure_pct: f64,
 ) -> anyhow::Result<RunResult> {
     let mut equity_curve = Vec::with_capacity(bars.len());
     let mut fills_buf = Vec::new();
@@ -364,74 +439,59 @@ pub async fn run_loop(
     // trade_shorts). On spot, a sell can only fill up to the coins held — the
     // live paper exchange clamps ("sell clamped to held base") or rejects
     // ("NAKED SELL rejected"). Without this the replay let grid sells open
-    // SHORTS, which in the 2025-26 decline produced fictional profits (+71% on
-    // ETH while ETH fell 59%).
+    // SHORTS, which in the 2025-26 decline produced fictional profits.
     let spot_only = perp.is_none();
+    let guard = crate::risk::PositionGuard::new(max_exposure_pct, 0.0, port.cash);
+    let limits = crate::risk::pre_trade::PreTradeLimits::default();
 
     for (i, bar) in bars.iter().enumerate() {
-        // Capital allocator sees this bar's closing equity before strategy runs.
-        capital.sync_equity(port.equity(bar.close), port.cash);
-        capital.reset_tick_grants();
-
-        // Advance the perp clock BEFORE on_tick so short MTM/funding are
-        // as-of this bar (no lookahead). Grid passes None (no perp needed).
         if let Some(p) = perp {
             p.set_clock(bar.timestamp);
         }
-        // Track cumulative deployment so CapitalManager budget caps behave
-        // like live. `strategy.name()` is the same key build_capital used.
-        let mut deployed = std::collections::BTreeMap::new();
-        deployed.insert(strategy.name().to_string(), port.deployed(bar.close));
-        capital.set_deployed(deployed);
+        let replay_tick = i < warmup_bars;
+        // The bar as four prices in time order, like the live engine ticking on
+        // book updates: open, then low/high in the order the bar's direction
+        // implies, then close. Strategies tick at each point (stops/TPs can hit
+        // intrabar), resting orders fill in the order the price reached them,
+        // and a trend entry limit gets one chance at the next point (then its
+        // own 60 s timeout cancels it, close to live).
+        let path = bar_path(bar);
+        for (k, (px, ts)) in path.iter().enumerate() {
+            let (px, ts) = (*px, *ts);
+            capital.sync_equity(port.equity(px), port.cash);
+            capital.reset_tick_grants();
+            let mut deployed = std::collections::BTreeMap::new();
+            deployed.insert(strategy.name().to_string(), port.deployed(px));
+            capital.set_deployed(deployed);
 
-        // 1. Evaluate resting orders against this bar (limit/stop crosses).
-        sim.evaluate(bar, &mut fills_buf);
-        // Capture `on_fill`'s returned orders instead of discarding them. Grid
-        // re-emits its resting orders each `on_tick` from `grid_layout`, so it
-        // returns empty here; trend also returns empty. But Swing returns
-        // non-empty resting orders (entry-buy fill → LimitMaker TP1 + StopMarket
-        // hard stop; TP1 fill → runner-stop replacement) that `on_tick` does NOT
-        // re-emit — discarding them meant TP1 scale-out never fired and the hard
-        // stop drifted. Submitting them through `sim.submit(.., bar, ..)` puts
-        // them in the resting book (or, if any future engine returns Market,
-        // fills at bar.close). Errors still propagate via `?`.
-        let mut on_fill_orders = Vec::new();
-        for f in fills_buf.drain(..) {
-            let Some(f) = spot_clamp(f, port.inventory_qty, spot_only) else { continue };
-            on_fill_orders.extend(strategy.on_fill(&f).await?);
-            port.apply_fill(&f);
+            // 1. Resting orders the price reached at this point.
+            sim.evaluate_tick(px, k == 0, ts, &mut fills_buf);
+            apply_fills(strategy, sim, port, &mut fills_buf, spot_only, px, ts).await?;
+
+            // 2. The strategy decides at this price.
+            let regime_label = regime.and_then(|t| t.get(symbol_of(strategy), ts));
+            let ctx = build_ctx_at(symbol_of(strategy), px, ts, &bars[..i], capital, replay_tick, regime_label);
+            let new_orders = strategy.on_tick(&ctx).await?;
+
+            // 3. Same pre-trade checks as the live engine; vetoed orders are
+            //    reported dropped so the strategy stops waiting for them.
+            let mut accepted = Vec::with_capacity(new_orders.len());
+            for req in new_orders {
+                match replay_pre_trade(&req, px, port, sim, &guard, &limits) {
+                    Ok(()) => accepted.push(req),
+                    Err(_) => {
+                        if let Some(c) = &req.client_order_id {
+                            strategy.on_order_dropped(c);
+                        }
+                    }
+                }
+            }
+            sim.submit_at(accepted, px, ts, &mut fills_buf);
+            apply_fills(strategy, sim, port, &mut fills_buf, spot_only, px, ts).await?;
+
+            // 4. Cancels requested by the strategy this tick.
+            sim.cancel(&strategy.pending_cancels());
         }
-        // Submit reactive orders from on_fill (resting for our engines).
-        // decision_bar = bar — same bar that just produced the fill.
-        let mut reactive = Vec::new();
-        sim.submit(on_fill_orders, bar, &mut reactive);
-        // No engine returns Market from on_fill today; if one did, `reactive`
-        // would hold same-bar market fills that we must NOT also re-feed (infinite
-        // loop). The assert catches a future regression. (reactive market fills,
-        // if a future engine needs them, must be held for next-bar-open — out of
-        // scope.)
-        debug_assert!(reactive.is_empty(), "on_fill returned a Market order — same-bar cascade not supported");
-
-        // 2. Build context and run the engine for this bar.
-        let regime_label = regime.and_then(|t| t.get(symbol_of(strategy), bar.timestamp));
-        let ctx = build_ctx_from(symbol_of(strategy), bar, &bars[..i], capital, /*replay*/ i < warmup_bars, regime_label);
-        let new_orders = strategy.on_tick(&ctx).await?;
-
-        // 3. Submit. Market fills now (at bar.close ± slippage); limit/stop rest.
-        sim.submit(new_orders, bar, &mut fills_buf);
-        // Same capture-and-submit as site 1 — see comment there for rationale.
-        let mut on_fill_orders = Vec::new();
-        for f in fills_buf.drain(..) {
-            let Some(f) = spot_clamp(f, port.inventory_qty, spot_only) else { continue };
-            on_fill_orders.extend(strategy.on_fill(&f).await?);
-            port.apply_fill(&f);
-        }
-        let mut reactive = Vec::new();
-        sim.submit(on_fill_orders, bar, &mut reactive);
-        debug_assert!(reactive.is_empty(), "on_fill returned a Market order — same-bar cascade not supported");
-
-        // 4. Cancels requested by the strategy this tick.
-        sim.cancel(&strategy.pending_cancels());
 
         // 5. Record equity at this bar's close.
         equity_curve.push((bar.timestamp, port.equity(bar.close)));
@@ -476,6 +536,19 @@ fn symbol_of(strategy: &dyn Strategy) -> &str {
 /// the grid → zero warmup trades, indicators warm by the time live bars
 /// arrive. (Equivalent to a trend-style replay gate without needing the
 /// strategy to read the flag.)
+fn build_ctx_at(
+    symbol: &str,
+    price: f64,
+    ts: i64,
+    prior: &[Bar],
+    capital: &CapitalManager,
+    replay: bool,
+    regime: Option<(i32, f64)>,
+) -> TickContext {
+    let at = Bar { timestamp: ts, open: price, high: price, low: price, close: price, volume: 0.0 };
+    build_ctx_from(symbol, &at, prior, capital, replay, regime)
+}
+
 fn build_ctx_from(
     symbol: &str,
     bar: &Bar,
@@ -600,5 +673,64 @@ mod spot_clamp_tests {
         b.side = OrderSide::Buy;
         assert_eq!(spot_clamp(b, 0.0, true).unwrap().quantity, 2.0);
         assert_eq!(spot_clamp(sell(2.0), 0.0, false).unwrap().quantity, 2.0);
+    }
+}
+
+#[cfg(test)]
+mod realism_tests {
+    use super::*;
+    use crate::backtest::fills::FillSim;
+    use crate::connector::types::{OrderRequest, OrderTypeReq};
+
+    fn bar(o: f64, h: f64, l: f64, c: f64) -> Bar {
+        Bar { timestamp: 1_000_000, open: o, high: h, low: l, close: c, volume: 1.0 }
+    }
+
+    #[test]
+    fn up_bar_visits_low_before_high_and_down_bar_the_reverse() {
+        let up = bar_path(&bar(100.0, 110.0, 95.0, 108.0));
+        assert_eq!([up[0].0, up[1].0, up[2].0, up[3].0], [100.0, 95.0, 110.0, 108.0]);
+        let down = bar_path(&bar(100.0, 104.0, 90.0, 92.0));
+        assert_eq!([down[1].0, down[2].0], [104.0, 90.0]);
+        assert!(up.windows(2).all(|w| w[0].1 < w[1].1), "timestamps increase along the path");
+    }
+
+    fn limit(side: OrderSide, price: f64, cid: &str) -> OrderRequest {
+        OrderRequest { symbol: "X".into(), side, order_type: OrderTypeReq::Limit, price: Some(price),
+            quantity: 1.0, time_in_force: None, client_order_id: Some(cid.into()), reduce_only: side == OrderSide::Sell }
+    }
+
+    #[test]
+    fn down_bar_fills_the_sell_before_the_buy() {
+        // Down bar: high first, then low. The sell at 104 fills before the buy at 91,
+        // so (with nothing held) the spot clamp would drop it — no same-bar round trip.
+        let mut sim = FillSim::new(0.0, 0.0, 0.0);
+        let mut out = Vec::new();
+        sim.submit_at(vec![limit(OrderSide::Buy, 91.0, "b"), limit(OrderSide::Sell, 104.0, "s")], 100.0, 0, &mut out);
+        let mut order = Vec::new();
+        for (k, (px, ts)) in bar_path(&bar(100.0, 105.0, 90.0, 92.0)).iter().enumerate() {
+            sim.evaluate_tick(*px, k == 0, *ts, &mut out);
+            order.extend(out.drain(..).map(|f| f.client_order_id.unwrap()));
+        }
+        assert_eq!(order, vec!["s".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn stop_gapped_through_at_the_open_fills_at_the_open() {
+        let mut sim = FillSim::new(0.0, 0.0, 0.0);
+        let mut out = Vec::new();
+        let stop = OrderRequest { symbol: "X".into(), side: OrderSide::Sell,
+            order_type: OrderTypeReq::StopMarket { stop_price: 95.0 }, price: None, quantity: 1.0,
+            time_in_force: None, client_order_id: None, reduce_only: true };
+        sim.submit_at(vec![stop], 100.0, 0, &mut out);
+        sim.evaluate_tick(90.0, true, 1, &mut out);
+        assert_eq!(out[0].price, 90.0, "gap below the stop fills at the open, not the stop");
+    }
+
+    #[test]
+    fn regime_labels_expire_after_two_hours() {
+        let tl = RegimeTimeline::from_json_str(r#"{"ETHUSDT":[{"ts":0,"regime":2,"confidence":0.9}]}"#).unwrap();
+        assert!(tl.get("ETH-USDT", MAX_LABEL_AGE_MS).is_some());
+        assert!(tl.get("ETH-USDT", MAX_LABEL_AGE_MS + 1).is_none(), "stale label must ungate like live");
     }
 }

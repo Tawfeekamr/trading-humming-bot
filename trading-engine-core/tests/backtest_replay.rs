@@ -45,7 +45,7 @@ fn cfg() -> ReplayConfig {
         funding_rate: None,
         swing: None,
         mean_reversion: MeanReversionConfig::default(),
-        regime: None,
+        regime: None, max_exposure_pct: 0.0,
     }
 }
 
@@ -150,7 +150,7 @@ async fn trend_long_runs_on_uptrend() {
         funding_rate: None,
         swing: None,
         mean_reversion: app_cfg.mean_reversion.clone(),
-        regime: None,
+        regime: None, max_exposure_pct: 0.0,
     };
     let bars = trending_bars(true, 400);
     let res = run_engine_on_bars(EngineKind::Trend, &rc, bars)
@@ -317,6 +317,7 @@ async fn on_fill_returned_orders_are_submitted_not_discarded() {
         /*bar_hours*/ 1.0,
         /*perp*/ None,
         /*regime*/ None,
+        /*max_exposure_pct*/ 0.0,
     )
     .await
     .expect("run_loop must complete");

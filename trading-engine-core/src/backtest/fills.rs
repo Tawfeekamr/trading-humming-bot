@@ -98,4 +98,68 @@ impl FillSim {
         }
         self.resting = keep;
     }
+
+    /// Market orders fill now at `price` ± slippage; limit/stop orders rest.
+    /// Tick-based counterpart of `submit` (which fills at the bar close).
+    pub fn submit_at(&mut self, orders: Vec<OrderRequest>, price: f64, ts: i64, out: &mut Vec<Fill>) {
+        for req in orders {
+            match req.order_type {
+                OrderTypeReq::Market => {
+                    let px = self.slip(req.side, price);
+                    out.push(Fill {
+                        fill_id: self.next_id(), order_id: req.client_order_id.clone().unwrap_or_default(),
+                        client_order_id: req.client_order_id.clone(), symbol: req.symbol.clone(),
+                        side: req.side, price: px, quantity: req.quantity,
+                        fee: self.taker_fee(req.quantity, px), timestamp: ts,
+                    });
+                }
+                _ => self.resting.push(RestingOrder { req, placed_ts: ts }),
+            }
+        }
+    }
+
+    /// Evaluate resting orders against ONE price on the bar's path (open,
+    /// low/high in path order, close). Evaluating point by point fills orders
+    /// in the order the price actually reached them, instead of filling both
+    /// sides of a wide bar as if the path didn't matter. `gap` is true for the
+    /// open (a jump from the previous close): a stop gapped through fills at
+    /// the open; elsewhere the path is continuous and a stop fills at its level.
+    pub fn evaluate_tick(&mut self, price: f64, gap: bool, ts: i64, out: &mut Vec<Fill>) {
+        let mut keep = Vec::with_capacity(self.resting.len());
+        let pending = std::mem::take(&mut self.resting);
+        for ro in pending {
+            let req = ro.req;
+            let fill_px = match (&req.order_type, req.side) {
+                (OrderTypeReq::Limit | OrderTypeReq::LimitMaker, OrderSide::Buy) =>
+                    req.price.filter(|p| price <= *p).map(|p| (p, false)),
+                (OrderTypeReq::Limit | OrderTypeReq::LimitMaker, OrderSide::Sell) =>
+                    req.price.filter(|p| price >= *p).map(|p| (p, false)),
+                (OrderTypeReq::StopMarket { stop_price }, OrderSide::Sell) if price <= *stop_price =>
+                    Some((if gap { stop_price.min(price) } else { *stop_price }, true)),
+                (OrderTypeReq::StopMarket { stop_price }, OrderSide::Buy) if price >= *stop_price =>
+                    Some((if gap { stop_price.max(price) } else { *stop_price }, true)),
+                _ => None,
+            };
+            match fill_px {
+                Some((px, is_taker)) => {
+                    let px = if is_taker { self.slip(req.side, px) } else { px };
+                    let fee = if is_taker { self.taker_fee(req.quantity, px) } else { self.maker_fee(req.quantity, px) };
+                    out.push(Fill {
+                        fill_id: self.next_id(), order_id: req.client_order_id.clone().unwrap_or_default(),
+                        client_order_id: req.client_order_id.clone(), symbol: req.symbol.clone(),
+                        side: req.side, price: px, quantity: req.quantity, fee, timestamp: ts,
+                    });
+                }
+                None => keep.push(RestingOrder { req, placed_ts: ro.placed_ts }),
+            }
+        }
+        self.resting = keep;
+    }
+
+    /// Resting buy orders (quantity, notional) — used for cash/exposure checks.
+    pub fn resting_buys(&self) -> (f64, f64) {
+        self.resting.iter()
+            .filter(|r| r.req.side == OrderSide::Buy)
+            .fold((0.0, 0.0), |(q, n), r| (q + r.req.quantity, n + r.req.quantity * r.req.price.unwrap_or(0.0)))
+    }
 }
