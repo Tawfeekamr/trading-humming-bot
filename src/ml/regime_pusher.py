@@ -314,6 +314,21 @@ def fetch_klines(session: requests.Session, base_url: str, pair: str) -> Optiona
     return df[["open", "high", "low", "close", "volume"]]
 
 
+MAX_BAR_AGE_HOURS = 2.0
+
+
+def last_bar_age_hours(df: pd.DataFrame, now: Optional[float] = None) -> Optional[float]:
+    """Hours since the latest bar CLOSED (bar open + 1h), or None if the index
+    has no usable timestamps."""
+    try:
+        last = df.index[-1]
+        last_s = last.timestamp() if hasattr(last, "timestamp") else float(last) / 1000.0
+    except Exception:
+        return None
+    now = time.time() if now is None else now
+    return (now - (last_s + 3600.0)) / 3600.0
+
+
 def collect_regime(
     models: dict[str, RegimeClassifier], session: requests.Session, base_url: str
 ) -> list[dict]:
@@ -323,6 +338,13 @@ def collect_regime(
         df = fetch_klines(session, base_url, pair)
         if df is None or len(df) < 60:  # need > warmup (~50) for a NaN-free last row
             log.warning("Insufficient bars for %s (got %s) — skipping", pair, len(df) if df is not None else 0)
+            continue
+        age_h = last_bar_age_hours(df)
+        if age_h is not None and age_h > MAX_BAR_AGE_HOURS:
+            # The engine's 1h bar cache stopped updating (e.g. feed down). Pushing
+            # a label from old bars would look fresh to the engine (it ages labels
+            # by push time) — skip so the cache expires and gating falls back to TA.
+            log.warning("Latest %s bar is %.1f h old — not pushing a stale regime", pair, age_h)
             continue
         result = compute_regime(df, clf)
         if result is None:

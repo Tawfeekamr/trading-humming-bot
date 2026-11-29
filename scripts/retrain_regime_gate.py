@@ -5,7 +5,9 @@ The candidate is trained with ``--train-end`` set ``--holdout-days`` before
 today, so the most recent days are unseen by it. Both the candidate and the
 current live model are scored on exactly those days, with the same now-cast
 labels the trainer uses. The candidate replaces the live model (``.pkl`` and
-its ``.metadata.json``) only if its hold-out accuracy is at least as high.
+its ``.metadata.json``) only if (see ``decide``) it beats the current model by
+at least ``MIN_MARGIN`` accuracy and doesn't collapse to fewer predicted
+classes. With no readable current model nothing is promoted automatically.
 
     python scripts/retrain_regime_gate.py --pair ETHUSDT \
         --candidate candidates/regime_ETH-USDT_clean.pkl \
@@ -30,6 +32,30 @@ def holdout_accuracy(model_path: str, X, y) -> float:
     clf.load_model()
     pred = clf._active_model.predict(X)
     return float((pred == y.to_numpy()).mean())
+
+
+MIN_MARGIN = 0.01  # candidate must be at least 1 accuracy point better
+
+
+def holdout_predictions(model_path: str, X):
+    from src.ml.regime_classifier import RegimeClassifier
+
+    clf = RegimeClassifier(model_path=model_path, model_type="random_forest")
+    clf.load_model()
+    return clf._active_model.predict(X)
+
+
+def decide(new_acc: float, cur_acc: float | None, new_classes: int, cur_classes: int,
+           true_classes: int, margin: float = MIN_MARGIN) -> tuple[str, str]:
+    """PROMOTE / KEEP with the reason. A tie no longer promotes; a missing
+    current model is not scored as 0 (that promoted any candidate)."""
+    if cur_acc is None:
+        return "KEEP", "no readable current model — promote manually after review"
+    if true_classes >= 2 and new_classes < min(cur_classes, true_classes):
+        return "KEEP", f"candidate predicts only {new_classes} of {true_classes} classes (collapsed)"
+    if new_acc < cur_acc + margin:
+        return "KEEP", f"candidate {new_acc:.4f} not ≥ current {cur_acc:.4f} + {margin}"
+    return "PROMOTE", f"candidate {new_acc:.4f} ≥ current {cur_acc:.4f} + {margin}"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -57,12 +83,21 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     X, y = hold[MARKET_FEATURE_COLS], hold["regime_label"].astype(int)
 
-    new_acc = holdout_accuracy(args.candidate, X, y)
-    cur_acc = holdout_accuracy(args.current, X, y) if Path(args.current).exists() else 0.0
-    decision = "PROMOTE" if new_acc >= cur_acc else "KEEP"
+    yv = y.to_numpy()
+    new_pred = holdout_predictions(args.candidate, X)
+    new_acc = float((new_pred == yv).mean())
+    cur_acc, cur_classes = None, 0
+    if Path(args.current).exists():
+        try:
+            cur_pred = holdout_predictions(args.current, X)
+            cur_acc, cur_classes = float((cur_pred == yv).mean()), len(set(cur_pred.tolist()))
+        except Exception as e:  # unreadable current model: don't treat as 0 accuracy
+            print(f"{args.pair}: current model unreadable ({e})")
+    decision, reason = decide(new_acc, cur_acc, len(set(new_pred.tolist())), cur_classes, len(set(yv.tolist())))
     print(json.dumps({"pair": args.pair, "holdout_rows": len(hold), "holdout_start": str(holdout_start),
-                      "candidate_accuracy": round(new_acc, 4), "current_accuracy": round(cur_acc, 4),
-                      "decision": decision}))
+                      "candidate_accuracy": round(new_acc, 4),
+                      "current_accuracy": None if cur_acc is None else round(cur_acc, 4),
+                      "decision": decision, "reason": reason}))
     if decision == "PROMOTE":
         shutil.copyfile(args.candidate, args.current)
         meta = Path(args.candidate + ".metadata.json")
