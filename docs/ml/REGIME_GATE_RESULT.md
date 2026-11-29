@@ -1,5 +1,20 @@
 # ML Regime Gate Replay — Result
 
+> **Latest run (2026-11-30, realistic replay).** After the 30 Nov audit the replay walks each bar
+> as four prices (open, low/high in path order, close), applies the live pre-trade checks, and
+> reports dropped orders to the strategies (`docs/ml/GRID_TREND_REPLAY_FIXED.md`). Re-running the
+> same pre-registered study on it gives the same conclusion:
+>
+> | Engine | Verdict | ON | OFF | Time-shifted mean | Timing p | Mean max DD ON / OFF |
+> |---|---|---:|---:|---:|---:|---:|
+> | Grid | **NO MATERIAL EFFECT** | −$26,348 | −$35,402 | −$25,653 | 0.50 | 10.4% / 12.3% |
+> | Trend | **RISK BRAKE ONLY** | −$407 | −$1,508 | −$129 | 0.75 | 0.46% / 0.73% |
+>
+> In both engines, random-time gates did as well as or better than the ML labels. The gate helps
+> only by making a losing strategy trade less. In-sample (information only): grid ON −$48,258 vs
+> OFF −$52,773; trend ON −$617 vs OFF −$4,750. Numbers: `REGIME_GATE_RESULT.json`. The earlier
+> bar-close run below is kept for the record (`REGIME_GATE_RESULT_v2_bar_close_replay.json`).
+
 Rules: `docs/ml/REGIME_GATE_PREREGISTRATION.md` (committed e40d665 before any test-period
 label or replay). Full numbers: `REGIME_GATE_RESULT.json`. Run 2026-11-28, corrected
 2026-11-29.

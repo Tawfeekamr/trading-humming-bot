@@ -1,4 +1,23 @@
-# Grid and Trend Replay on the Fixed Code (2026-11-29)
+# Grid and Trend Replay on the Fixed Code (2026-11-29, updated 2026-11-30)
+
+> **Update 2026-11-30: realistic replay.** After the audit, the replay also walks each bar as
+> four prices (open, low/high in path order, close), applies the live pre-trade checks, reports
+> dropped orders to the strategies, and keeps trend state per run. Grid sells are sized from the
+> coins held. Numbers: `GRID_TREND_REPLAY_REALISTIC.json`.
+>
+> | Run | Unseen 2026-08-16 → 11-26 | Trades | Full 2025-10-01 → 2026-11-26 | Trades | Coin price (full) |
+> |---|---:|---:|---:|---:|---:|
+> | Grid ETH | −4.1% | 7 | −5.2% | 54 | −59.3% |
+> | Grid BNB | −7.4% | 3 | −13.4% | 35 | −45.3% |
+> | Grid DOGE | −10.1% | 21 | −17.3% | 115 | −75.7% |
+> | Grid XRP | −4.7% | 26 | −7.5% | 93 | −66.7% |
+> | Trend BNB | +0.06% | 41 | +0.43% (PF 1.26) | 176 | |
+> | Trend DOGE | +0.05% | 43 | +0.46% (PF 1.12) | 192 | |
+> | Trend XRP | −0.52% | 45 | −0.25% (PF 0.97) | 219 | |
+>
+> The grid still loses on every coin in both periods, so it is switched off in config
+> (`grid.enabled: false`). Trend is roughly flat: slightly positive on BNB and DOGE over 14
+> months, slightly negative on XRP, with small dollar amounts because its positions are small.
 
 Both engines replayed as they run live (live config, ML regime gate on with labels from the
 deployed models), before and after two replay/engine fixes. Each coin starts with the $100k
