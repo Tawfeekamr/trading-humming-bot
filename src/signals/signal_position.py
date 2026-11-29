@@ -50,6 +50,18 @@ class SignalPosition:
         return int((time.time() - self.entry_timestamp) / 60) if self.entry_timestamp else 0
 
 
+def _stash_last_slice(pos: "SignalPosition", qty: float, pnl: float) -> None:
+    """Remember the size and P&L of the slice just closed.
+
+    close_position() returns the CUMULATIVE trade P&L, but the daily-loss guard
+    must add each realised slice once, and fees are charged per slice. These are
+    plain attributes, not dataclass fields, so asdict() never persists them and
+    the on-disk JSON (shared with the Rust mirror) is unchanged.
+    """
+    pos.last_slice_qty = qty
+    pos.last_slice_pnl = pnl
+
+
 class SignalPositionManager:
     def __init__(self, config: dict, state_suffix: str = ""):
         self._max_positions = config.get("max_positions", 3)
@@ -131,6 +143,7 @@ class SignalPositionManager:
             pnl = _side_pnl(pos.side, pos.entry_price, price, close_amount)
             pos.amount_closed += close_amount
             pos.realized_pnl += pnl
+            _stash_last_slice(pos, close_amount, pnl)
             if reason == "tp1":
                 pos.tp1_hit = True
             elif reason == "tp2":
@@ -159,6 +172,7 @@ class SignalPositionManager:
             pnl = _side_pnl(pos.side, pos.entry_price, price, remaining)
             pos.amount_closed = pos.amount
             pos.realized_pnl += pnl
+            _stash_last_slice(pos, remaining, pnl)
             if reason == "tp3":
                 pos.tp3_hit = True
             pos.is_closed = True

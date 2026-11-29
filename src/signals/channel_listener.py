@@ -11,11 +11,23 @@ import json
 import logging
 import queue
 import threading
+import time
 from collections import deque
 from pathlib import Path
 from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
+
+# Messages older than this are not replayed from disk on startup (a signal
+# posted hours ago is stale; the engine applies the same cut-off with an audit
+# row). Overridable per listener via max_message_age_seconds.
+DEFAULT_MAX_MESSAGE_AGE_SECONDS = 6 * 3600
+
+
+def message_key(msg: dict) -> tuple:
+    """Dedup key for a channel message. Telegram message ids are only unique
+    WITHIN a channel, so two channels can share an id; key on both."""
+    return (int(msg.get("channel_id") or 0), int(msg.get("message_id") or 0))
 
 
 class ChannelListener:
@@ -24,7 +36,8 @@ class ChannelListener:
     def __init__(self, api_id: int, api_hash: str,
                  channel_ids: list[int],
                  session_name: str = "signal_listener",
-                 on_signal: Optional[Callable] = None):
+                 on_signal: Optional[Callable] = None,
+                 max_message_age_seconds: float = DEFAULT_MAX_MESSAGE_AGE_SECONDS):
         self._api_id = api_id
         self._api_hash = api_hash
         self._channel_ids = set(channel_ids)
@@ -32,7 +45,9 @@ class ChannelListener:
         self._on_signal = on_signal
         self._client = None
         self._running = False
+        # (channel_id, message_id) keys; ids alone collide across channels.
         self._processed_ids: deque = deque(maxlen=500)
+        self._max_message_age_seconds = max_message_age_seconds
         self._message_queue: queue.Queue = queue.Queue(maxsize=50)
         self._thread: Optional[threading.Thread] = None
         self._queue_path = Path("data/signal_queue.jsonl")
@@ -65,7 +80,13 @@ class ChannelListener:
             logger.error(f"Failed to persist signal message: {e}")
 
     def _load_persisted_messages(self):
-        """Load unconsumed messages from disk into memory queue on startup."""
+        """Load unconsumed messages from disk into memory queue on startup.
+
+        Keeps the NEWEST messages: the file is append-ordered, and the old loop
+        stopped at the first queue.Full, so after a long outage it replayed the
+        oldest 50 (stale signals) and dropped the newest. Messages older than
+        max_message_age_seconds are skipped (and logged).
+        """
         if not self._queue_path.exists():
             return
         try:
@@ -73,7 +94,9 @@ class ChannelListener:
             if not content:
                 return
 
-            count = 0
+            msgs = []
+            too_old = 0
+            now = time.time()
             for line in content.split("\n"):
                 line = line.strip()
                 if not line:
@@ -84,15 +107,30 @@ class ChannelListener:
                     continue
 
                 # Add to dedup so Telethon won't re-add these on reconnect
-                msg_id = msg.get("message_id")
-                if msg_id is not None:
-                    self._processed_ids.append(msg_id)
+                if msg.get("message_id") is not None:
+                    self._processed_ids.append(message_key(msg))
 
+                ts = msg.get("timestamp")
+                if (ts is not None and self._max_message_age_seconds
+                        and now - float(ts) > self._max_message_age_seconds):
+                    too_old += 1
+                    continue
+                msgs.append(msg)
+
+            if too_old:
+                logger.info(f"Skipped {too_old} persisted signal(s) older than "
+                            f"{self._max_message_age_seconds / 3600:.1f}h")
+            capacity = self._message_queue.maxsize or len(msgs)
+            if len(msgs) > capacity:
+                logger.warning(f"{len(msgs) - capacity} older persisted message(s) dropped "
+                               f"(queue holds {capacity}); keeping the newest")
+                msgs = msgs[-capacity:]
+            count = 0
+            for msg in msgs:
                 try:
                     self._message_queue.put_nowait(msg)
                     count += 1
                 except queue.Full:
-                    logger.warning("Queue full during startup load, some persisted messages dropped")
                     break
 
             # Clear file — fresh start; new arrivals will re-persist
@@ -123,9 +161,10 @@ class ChannelListener:
 
         @self._client.on(events.NewMessage(chats=list(self._channel_ids)))
         async def handler(event):
-            if event.message.id in self._processed_ids:
+            key = (int(event.chat_id or 0), int(event.message.id))
+            if key in self._processed_ids:
                 return
-            self._processed_ids.append(event.message.id)
+            self._processed_ids.append(key)
 
             text = event.message.text or ""
             if not text.strip():
@@ -174,7 +213,8 @@ class ChannelListener:
                 "channel_name": channel_name,
                 "text": f"[EDIT] {text}",
                 "message_id": event.message.id,
-                "timestamp": event.message.date.timestamp(),
+                # Age an edit from when it was edited, not when first posted.
+                "timestamp": (getattr(event.message, "edit_date", None) or event.message.date).timestamp(),
             }
 
             self._persist_message(msg)

@@ -4,6 +4,7 @@ positions in signal_positions.json. The Rust engine manages exits (TP/SL/close).
 Also runs the Telegram command handler (poll_once loop) for /pnl_all etc.
 """
 import asyncio
+import html
 import logging
 import os
 import threading
@@ -192,16 +193,29 @@ def _telegram_send(message: str):
     if not token or not chat_id:
         logger.warning("Telegram creds missing — skipping signal alert")
         return
-    try:
-        import urllib.request, json
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        body = json.dumps({
-            "chat_id": chat_id,
-            "text": message,
-            "parse_mode": "HTML",
-        }).encode()
-        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+    import urllib.error, urllib.request, json
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+
+    def _post(payload):
+        req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                     headers={"Content-Type": "application/json"})
         urllib.request.urlopen(req, timeout=10)
+
+    # SignalEngine._notify HTML-escapes untrusted text (channel names, LLM
+    # output) before it gets here. If Telegram still rejects the HTML (400:
+    # "can't parse entities"), resend the same text as plain text rather than
+    # losing the alert.
+    try:
+        _post({"chat_id": chat_id, "text": message, "parse_mode": "HTML"})
+    except urllib.error.HTTPError as e:
+        if e.code != 400:
+            logger.error("Telegram send failed: %s", e)
+            return
+        logger.warning("Telegram rejected HTML alert (%s); resending as plain text", e)
+        try:
+            _post({"chat_id": chat_id, "text": html.unescape(message)})
+        except Exception as e2:
+            logger.error("Telegram plain-text resend failed: %s", e2)
     except Exception as e:
         logger.error("Telegram send failed: %s", e)
 
