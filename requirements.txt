@@ -25,6 +25,9 @@ psutil==7.0.0
 # so the loaded .pkl matches the runtime — avoids the InconsistentVersion warning
 # and guarantees prediction consistency (signal image + CI test env + training).
 scikit-learn==1.6.1
+# Was unpinned (pip picked the newest). Pinned to the same version as the
+# signal/regime-pusher image (requirements.signal.txt) so train == serve.
+scipy==1.15.3
 
 # Backtesting
 vectorbt==1.0.0

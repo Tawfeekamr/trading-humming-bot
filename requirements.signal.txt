@@ -13,4 +13,12 @@ pandas==2.3.3
 pandas_ta==0.4.71b0
 telethon>=1.37.0
 scikit-learn==1.6.1
+# Pinned so the serving image computes with the same numeric stack the regime
+# models are trained/tested with (requirements.txt). numpy matches
+# requirements.txt exactly (numba 0.61.2, pulled in by pandas_ta, also caps
+# numpy <2.3). scipy 1.15.3 supports numpy 2.2.x (<2.5), Python 3.12 (CI) and
+# 3.13 (this image), and satisfies scikit-learn 1.6.1 (scipy>=1.6.0); the same
+# pin is in requirements.txt.
+numpy==2.2.6
+scipy==1.15.3
 requests>=2.31

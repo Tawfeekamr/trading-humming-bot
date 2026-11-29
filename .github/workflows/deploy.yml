@@ -1,30 +1,55 @@
 name: Deploy Bot
 
+# Flow:  test ┐
+#        build-rust  ├─> deploy (exact sha, health-gated, auto-rollback) ─> promote-latest
+#        build-signal┘
+#
+# Builds push ONLY :<sha>. Nothing becomes :latest until tests passed AND the
+# server reported every service healthy on that sha (promote-latest job).
+#
+# Manual redeploy of an earlier build: Actions → Deploy Bot → Run workflow,
+# image_tag = the full 40-char commit sha (tests/builds are skipped; that sha's
+# images must already exist in GHCR).
+
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Redeploy an existing build: full 40-char commit sha (empty = build and deploy this commit)"
+        required: false
+        default: ""
+        type: string
 
-# Only one deploy run at a time — a new push to main cancels any in-progress
-# deploy, so back-to-back merges produce one run instead of N racing in parallel.
+# Least privilege by default; jobs that push images widen it themselves.
+permissions:
+  contents: read
+
+# One deploy at a time. Queue instead of cancel: cancelling the runner mid-way
+# would not stop the remote SSM script (which may be mid-rollback), so a second
+# run could race it on the host. GitHub keeps only the newest pending run.
 concurrency:
   group: deploy-main
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   PYTHON_VERSION: "3.12"
   AWS_REGION: "ap-northeast-1"
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   REGISTRY: ghcr.io
+  BOT_IMAGE: ghcr.io/tawfeekamr/trading-bot
+  SIGNAL_IMAGE: ghcr.io/tawfeekamr/trading-signal-listener
 
 jobs:
   test:
     name: Run Tests
+    if: ${{ !inputs.image_tag }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
@@ -33,10 +58,12 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11)
+        with:
+          toolchain: stable
 
       - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "trading-engine-core -> target"
 
@@ -56,87 +83,99 @@ jobs:
 
   build-rust:
     name: Build Rust Bot
-    # No `needs: test` — runs in parallel with it. deploy still requires test
-    # (see below), so broken code never ships; this just stops the Docker build
-    # from waiting ~2.5m for the test job to finish.
+    # Runs in parallel with test to keep the critical path short. It pushes
+    # ONLY the immutable :<sha> tag, so an untested build can never become
+    # :latest; deploy + promote-latest both gate on test.
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main'
+    if: ${{ github.ref == 'refs/heads/main' && !inputs.image_tag }}
     permissions:
       contents: read
       packages: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Build and push Rust bot
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: Dockerfile.rust
           push: true
-          # Cache layers (deps + compile) in GHA — was no-cache:true, which forced
-          # a full Rust rebuild every deploy (~3m). Cache is content-addressed, so
-          # it invalidates automatically on Cargo.toml/Dockerfile/source change.
+          # Cache layers (deps + compile) in GHA — content-addressed, so it
+          # invalidates automatically on Cargo.toml/Dockerfile/source change.
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          tags: |
-            ${{ env.REGISTRY }}/tawfeekamr/trading-bot:latest
-            ${{ env.REGISTRY }}/tawfeekamr/trading-bot:${{ github.sha }}
+          tags: ${{ env.BOT_IMAGE }}:${{ github.sha }}
 
   build-signal:
     name: Build Signal Listener
-    # Parallel with test (see build-rust note). deploy still gates on test.
+    # Parallel with test; pushes only :<sha> (see build-rust note).
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main'
+    if: ${{ github.ref == 'refs/heads/main' && !inputs.image_tag }}
     permissions:
       contents: read
       packages: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Build and push Signal listener
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: Dockerfile.hybrid
           push: true
-          tags: |
-            ${{ env.REGISTRY }}/tawfeekamr/trading-signal-listener:latest
-            ${{ env.REGISTRY }}/tawfeekamr/trading-signal-listener:${{ github.sha }}
+          tags: ${{ env.SIGNAL_IMAGE }}:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
   deploy:
     name: Deploy to AWS Tokyo
-    # Requires test AND both builds. Builds now run in parallel with test, so the
-    # critical path is max(test, build) + deploy (~4m) instead of test + build + deploy (~7m).
+    # Requires test AND both builds to succeed (a normal push). For a manual
+    # image_tag redeploy those jobs are skipped, which !failure() allows.
     needs: [test, build-rust, build-signal]
+    if: ${{ !cancelled() && !failure() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    env:
+      INSTANCE_ID: ${{ secrets.EC2_INSTANCE_ID }}
+      INPUT_IMAGE_TAG: ${{ inputs.image_tag }}
 
     steps:
+      - name: Resolve the commit/image tag to deploy
+        id: tag
+        run: |
+          TAG="${INPUT_IMAGE_TAG:-$GITHUB_SHA}"
+          if ! [[ "$TAG" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::image_tag must be a full 40-char lowercase commit sha"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Deploying $TAG"
+
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -146,15 +185,15 @@ jobs:
         run: |
           echo "=== Checking instance status ==="
           aws ec2 describe-instance-status \
-            --instance-ids "${{ secrets.EC2_INSTANCE_ID }}" \
+            --instance-ids "$INSTANCE_ID" \
             --query 'InstanceStatuses[0].{State:InstanceState.Name, System:SystemStatus.Status, Instance:InstanceStatus.Status}' \
             --output table 2>&1 || true
 
           echo "=== Testing SSM agent ==="
           TEST_ID=$(aws ssm send-command \
             --document-name "AWS-RunShellScript" \
-            --instance-ids "${{ secrets.EC2_INSTANCE_ID }}" \
-            --region "${{ env.AWS_REGION }}" \
+            --instance-ids "$INSTANCE_ID" \
+            --region "$AWS_REGION" \
             --parameters commands='["echo SSM_ALIVE"]' \
             --timeout-seconds 30 \
             --comment "SSM health check" \
@@ -166,7 +205,7 @@ jobs:
           for i in $(seq 1 6); do
             STATUS=$(aws ssm get-command-invocation \
               --command-id "$TEST_ID" \
-              --instance-id "${{ secrets.EC2_INSTANCE_ID }}" \
+              --instance-id "$INSTANCE_ID" \
               --query "Status" \
               --output text 2>/dev/null || echo "Pending")
             echo "Health check attempt $i: $STATUS"
@@ -176,14 +215,13 @@ jobs:
               break
             elif [ "$STATUS" = "Failed" ]; then
               echo "SSM agent unhealthy — rebooting EC2 instance"
-              aws ec2 reboot-instances --instance-ids "${{ secrets.EC2_INSTANCE_ID }}"
+              aws ec2 reboot-instances --instance-ids "$INSTANCE_ID"
               echo "Waiting 60s for instance to reboot and SSM agent to recover..."
               sleep 60
-              # Test again after reboot
               TEST_ID2=$(aws ssm send-command \
                 --document-name "AWS-RunShellScript" \
-                --instance-ids "${{ secrets.EC2_INSTANCE_ID }}" \
-                --region "${{ env.AWS_REGION }}" \
+                --instance-ids "$INSTANCE_ID" \
+                --region "$AWS_REGION" \
                 --parameters commands='["echo SSM_ALIVE_AFTER_REBOOT"]' \
                 --timeout-seconds 60 \
                 --comment "SSM health check after reboot" \
@@ -192,7 +230,7 @@ jobs:
               for j in $(seq 1 12); do
                 STATUS2=$(aws ssm get-command-invocation \
                   --command-id "$TEST_ID2" \
-                  --instance-id "${{ secrets.EC2_INSTANCE_ID }}" \
+                  --instance-id "$INSTANCE_ID" \
                   --query "Status" \
                   --output text 2>/dev/null || echo "Pending")
                 echo "Post-reboot check $j: $STATUS2"
@@ -216,198 +254,139 @@ jobs:
             exit 1
           fi
 
-      - name: Write futures keys into listener env (.env.docker)
-        # The one-listener refactor runs both spot + futures engines in the
-        # single signal-listener container. The futures engine reads its
-        # BINANCE_FUTURES_KEY/SECRET from env, which the listener loads via
-        # python-dotenv from .env.docker. Append both keys idempotently (grep
-        # guard) BEFORE the container is recreated, and fail loudly if a repo
-        # secret is unset so we never ship a half-configured futures engine.
+      # Futures API keys are NO LONGER sent from GitHub secrets through
+      # send-command (that put plaintext keys in SSM command history, and the
+      # old grep guard meant a rotated key never reached the server). The host
+      # now reads them itself from SSM Parameter Store SecureStrings
+      # /trading-bot/BINANCE_FUTURES_KEY and /trading-bot/BINANCE_FUTURES_SECRET
+      # on every deploy (scripts/deploy/remote_deploy.sh). The owner creates
+      # those parameters once; until then the deploy warns and keeps the
+      # values already in .env.docker.
+
+      - name: Deploy exact commit via SSM (health-gated, auto-rollback)
         env:
-          FUTURES_KEY: ${{ secrets.BINANCE_FUTURES_KEY }}
-          FUTURES_SECRET: ${{ secrets.BINANCE_FUTURES_SECRET }}
+          TARGET_SHA: ${{ steps.tag.outputs.tag }}
         run: |
-          if [ -z "$FUTURES_KEY" ] || [ -z "$FUTURES_SECRET" ]; then
-            echo "::error::BINANCE_FUTURES_KEY/SECRET repo secrets not set"
-            exit 1
-          fi
+          # The remote side records the running commit, then runs the deploy
+          # script FROM THE TARGET COMMIT (copied to /tmp, since it checks out
+          # other commits while running). The script waits for every service
+          # to be healthy, else rolls back and exits non-zero.
+          jq -n --arg sha "$TARGET_SHA" --arg region "$AWS_REGION" '{
+            commands: [
+              "set -e",
+              "cd /home/ec2-user/trading-humming-bot",
+              "git fetch --quiet origin",
+              ("git cat-file -e " + $sha + "^{commit}"),
+              "PREV_SHA=$(git rev-parse HEAD)",
+              ("git show " + $sha + ":scripts/deploy/remote_deploy.sh > /tmp/remote_deploy.sh"),
+              ("bash /tmp/remote_deploy.sh " + $sha + " \"$PREV_SHA\" " + $region)
+            ],
+            executionTimeout: ["1500"]
+          }' > ssm-params.json
 
-          # The secret values must flow from the runner to the EC2 host, so the
-          # commands JSON is double-quoted: $FUTURES_KEY/$FUTURES_SECRET expand
-          # HERE (on the runner) into the literals sent to SSM. The literal key
-          # is embedded via single quotes inside the remote command so the
-          # remote shell writes the value verbatim and never re-expands it.
           COMMAND_ID=$(aws ssm send-command \
             --document-name "AWS-RunShellScript" \
-            --instance-ids "${{ secrets.EC2_INSTANCE_ID }}" \
-            --region "${{ env.AWS_REGION }}" \
-            --parameters commands="[\"grep -q '^BINANCE_FUTURES_KEY=' /home/ec2-user/trading-humming-bot/.env.docker || echo 'BINANCE_FUTURES_KEY=$FUTURES_KEY' >> /home/ec2-user/trading-humming-bot/.env.docker\",\"grep -q '^BINANCE_FUTURES_SECRET=' /home/ec2-user/trading-humming-bot/.env.docker || echo 'BINANCE_FUTURES_SECRET=$FUTURES_SECRET' >> /home/ec2-user/trading-humming-bot/.env.docker\",\"grep -c BINANCE /home/ec2-user/trading-humming-bot/.env.docker\"]" \
-            --timeout-seconds 60 \
-            --comment "Append futures keys to .env.docker idempotently" \
+            --instance-ids "$INSTANCE_ID" \
+            --region "$AWS_REGION" \
+            --parameters file://ssm-params.json \
+            --timeout-seconds 120 \
+            --comment "Deploy ${TARGET_SHA:0:12} (health-gated)" \
             --query "Command.CommandId" \
             --output text)
-
           echo "SSM Command ID: $COMMAND_ID"
 
-          for i in $(seq 1 12); do
+          show() {
+            aws ssm get-command-invocation --command-id "$COMMAND_ID" \
+              --instance-id "$INSTANCE_ID" --query "$1" --output text
+          }
+          # pull + up + 120s health wait + possible rollback (+ its health wait)
+          for i in $(seq 1 150); do
             STATUS=$(aws ssm get-command-invocation \
               --command-id "$COMMAND_ID" \
-              --instance-id "${{ secrets.EC2_INSTANCE_ID }}" \
+              --instance-id "$INSTANCE_ID" \
               --query "Status" \
               --output text 2>/dev/null || echo "Pending")
             echo "Attempt $i: $STATUS"
-            if [ "$STATUS" = "Success" ]; then
-              echo "=== Futures-keys step output ==="
-              aws ssm get-command-invocation \
-                --command-id "$COMMAND_ID" \
-                --instance-id "${{ secrets.EC2_INSTANCE_ID }}" \
-                --query "StandardOutputContent" \
-                --output text
-              exit 0
-            elif [ "$STATUS" = "Failed" ]; then
-              echo "=== Futures-keys step FAILED — Output ==="
-              aws ssm get-command-invocation \
-                --command-id "$COMMAND_ID" \
-                --instance-id "${{ secrets.EC2_INSTANCE_ID }}" \
-                --query "StandardOutputContent" \
-                --output text
-              echo "=== Futures-keys step FAILED — Stderr ==="
-              aws ssm get-command-invocation \
-                --command-id "$COMMAND_ID" \
-                --instance-id "${{ secrets.EC2_INSTANCE_ID }}" \
-                --query "StandardErrorContent" \
-                --output text
-              exit 1
-            fi
-            sleep 5
-          done
-          echo "Futures-keys SSM step timed out"
-          exit 1
-
-      - name: Deploy via SSM
-        run: |
-          COMMAND_ID=$(aws ssm send-command \
-            --document-name "AWS-RunShellScript" \
-            --instance-ids "${{ secrets.EC2_INSTANCE_ID }}" \
-            --region "${{ env.AWS_REGION }}" \
-            --parameters commands='[
-              "cd /home/ec2-user/trading-humming-bot && git fetch origin && git reset --hard origin/main 2>&1 || exit 1",
-              "cd /home/ec2-user/trading-humming-bot && mkdir -p data logs models",
-              "cd /home/ec2-user/trading-humming-bot && docker compose -f docker-compose.rust.yml pull 2>&1",
-              "cd /home/ec2-user/trading-humming-bot && docker compose -f docker-compose.rust.yml up -d --force-recreate --remove-orphans 2>&1",
-              "sleep 10 && cd /home/ec2-user/trading-humming-bot && docker compose -f docker-compose.rust.yml ps 2>&1",
-              "docker image prune -af 2>&1 || true"
-            ]' \
-            --timeout-seconds 300 \
-            --comment "Deploying Rust stack via GitHub Actions" \
-            --query "Command.CommandId" \
-            --output text)
-
-          echo "SSM Command ID: $COMMAND_ID"
-
-          for i in $(seq 1 30); do
-            STATUS=$(aws ssm get-command-invocation \
-              --command-id "$COMMAND_ID" \
-              --instance-id "${{ secrets.EC2_INSTANCE_ID }}" \
-              --query "Status" \
-              --output text 2>/dev/null || echo "Pending")
-            echo "Attempt $i: $STATUS"
-            if [ "$STATUS" = "Success" ]; then
-              echo "=== Deploy Output ==="
-              aws ssm get-command-invocation \
-                --command-id "$COMMAND_ID" \
-                --instance-id "${{ secrets.EC2_INSTANCE_ID }}" \
-                --query "StandardOutputContent" \
-                --output text
-              echo "Deploy successful"
-              exit 0
-            elif [ "$STATUS" = "Failed" ]; then
-              echo "=== Deploy FAILED — Output ==="
-              aws ssm get-command-invocation \
-                --command-id "$COMMAND_ID" \
-                --instance-id "${{ secrets.EC2_INSTANCE_ID }}" \
-                --query "StandardOutputContent" \
-                --output text
-              echo "=== Deploy FAILED — Stderr ==="
-              aws ssm get-command-invocation \
-                --command-id "$COMMAND_ID" \
-                --instance-id "${{ secrets.EC2_INSTANCE_ID }}" \
-                --query "StandardErrorContent" \
-                --output text
-              exit 1
-            fi
+            case "$STATUS" in
+              Success)
+                echo "=== Deploy Output ==="; show StandardOutputContent
+                echo "Deploy successful and healthy"
+                exit 0 ;;
+              Failed|Cancelled|TimedOut)
+                echo "=== Deploy FAILED ($STATUS) — Output ==="; show StandardOutputContent
+                echo "=== Deploy FAILED — Stderr ==="; show StandardErrorContent
+                echo "::error::Deploy failed; see output above for whether the rollback succeeded"
+                exit 1 ;;
+            esac
             sleep 10
           done
-          echo "Deploy timed out"
-          exit 1
-
-      - name: Verify containers are running
-        run: |
-          sleep 15
-          COMMAND_ID=$(aws ssm send-command \
-            --document-name "AWS-RunShellScript" \
-            --instance-ids "${{ secrets.EC2_INSTANCE_ID }}" \
-            --region "${{ env.AWS_REGION }}" \
-            --parameters commands='[
-              "cd /home/ec2-user/trading-humming-bot && docker compose -f docker-compose.rust.yml ps 2>&1",
-              "echo SEPARATOR",
-              "cd /home/ec2-user/trading-humming-bot && docker compose -f docker-compose.rust.yml logs --tail=30 2>&1"
-            ]' \
-            --timeout-seconds 60 \
-            --comment "Verify Rust deployment" \
-            --query "Command.CommandId" \
-            --output text)
-
-          for i in $(seq 1 12); do
-            STATUS=$(aws ssm get-command-invocation \
-              --command-id "$COMMAND_ID" \
-              --instance-id "${{ secrets.EC2_INSTANCE_ID }}" \
-              --query "Status" \
-              --output text 2>/dev/null || echo "Pending")
-            if [ "$STATUS" = "Success" ]; then
-              OUTPUT=$(aws ssm get-command-invocation \
-                --command-id "$COMMAND_ID" \
-                --instance-id "${{ secrets.EC2_INSTANCE_ID }}" \
-                --query "StandardOutputContent" \
-                --output text)
-              echo "=== Container Status ==="
-              echo "$OUTPUT"
-              if echo "$OUTPUT" | grep -qE "Up|running"; then
-                echo "Stack is running"
-                exit 0
-              fi
-              echo "=== No containers running — showing recent logs ==="
-              echo "$OUTPUT" | sed -n '/^SEPARATOR$/,$ p'
-              exit 1
-            elif [ "$STATUS" = "Failed" ]; then
-              echo "Verify failed"
-              aws ssm get-command-invocation \
-                --command-id "$COMMAND_ID" \
-                --instance-id "${{ secrets.EC2_INSTANCE_ID }}" \
-                --query "StandardErrorContent" \
-                --output text
-              exit 1
-            fi
-            sleep 5
-          done
-          echo "Verify timed out"
+          echo "Deploy timed out waiting for SSM"
           exit 1
 
       - name: Notify Telegram on success
         if: success()
+        env:
+          # Passed via env (never inline ${{ }} in the script): the commit
+          # message is user-controlled text.
+          COMMIT_MSG_RAW: ${{ github.event.head_commit.message }}
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TARGET_SHA: ${{ steps.tag.outputs.tag }}
         run: |
-          COMMIT_MSG=$(echo "${{ github.event.head_commit.message }}" | head -1)
-          curl -s -X POST \
-            "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
-            -d chat_id=${{ secrets.TELEGRAM_CHAT_ID }} \
-            -d parse_mode=HTML \
-            -d text="🚀 <b>Rust Stack Deployed</b>%0A•••%0A📝 ${COMMIT_MSG}%0A🔗 Commit: ${{ github.sha }}%0A⏰ $(date -u +'%Y-%m-%d %H:%M UTC')"
+          COMMIT_MSG=$(printf '%s\n' "${COMMIT_MSG_RAW:-manual redeploy}" | head -1 \
+            | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')
+          TEXT=$(printf '🚀 <b>Rust Stack Deployed</b>\n•••\n📝 %s\n🔗 Commit: %s\n⏰ %s' \
+            "$COMMIT_MSG" "$TARGET_SHA" "$(date -u +'%Y-%m-%d %H:%M UTC')")
+          curl -s -o /dev/null -X POST \
+            "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TG_CHAT}" \
+            --data-urlencode "parse_mode=HTML" \
+            --data-urlencode "text=${TEXT}" || true
 
       - name: Notify Telegram on failure
         if: failure()
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TARGET_SHA: ${{ steps.tag.outputs.tag || github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          curl -s -X POST \
-            "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
-            -d chat_id=${{ secrets.TELEGRAM_CHAT_ID }} \
-            -d parse_mode=HTML \
-            -d text="❌ <b>Rust Deploy FAILED</b>%0A•••%0A🔗 Commit: ${{ github.sha }}%0ACheck: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          TEXT=$(printf '❌ <b>Rust Deploy FAILED</b> (auto-rollback attempted)\n•••\n🔗 Commit: %s\nCheck: %s' \
+            "$TARGET_SHA" "$RUN_URL")
+          curl -s -o /dev/null -X POST \
+            "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TG_CHAT}" \
+            --data-urlencode "parse_mode=HTML" \
+            --data-urlencode "text=${TEXT}" || true
+
+  promote-latest:
+    name: Promote tested sha to :latest
+    # Only after tests passed (or a known-good manual redeploy) AND the server
+    # reported every service healthy on this exact sha. Re-tags in the
+    # registry (no rebuild), so :latest is byte-identical to what runs.
+    needs: [deploy]
+    if: ${{ !cancelled() && needs.deploy.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Re-tag sha -> latest
+        env:
+          TAG: ${{ needs.deploy.outputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::bad tag"; exit 1; }
+          for IMG in "$BOT_IMAGE" "$SIGNAL_IMAGE"; do
+            docker buildx imagetools create --tag "$IMG:latest" "$IMG:$TAG"
+            echo "$IMG:latest -> $IMG:$TAG"
+          done

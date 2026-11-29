@@ -1,16 +1,24 @@
 # Docker Compose for the Rust trading bot + Python signal listener
 # Images are built in CI and pushed to ghcr.io — EC2 just pulls and runs.
 # Usage: docker compose -f docker-compose.rust.yml pull && docker compose -f docker-compose.rust.yml up -d
+#
+# IMAGE_TAG selects which build to run. CI deploys set it to the exact commit
+# SHA it tested (see .github/workflows/deploy.yml + scripts/deploy/remote_deploy.sh);
+# unset, it falls back to :latest, which CI only moves after a healthy deploy.
+# Pin by hand:  IMAGE_TAG=<40-char sha> docker compose -f docker-compose.rust.yml up -d
 
 services:
   # ── Rust Trading Engine (API server on port 3030) ────────────────
   rust-bot:
-    image: ghcr.io/tawfeekamr/trading-bot:latest
+    image: ghcr.io/tawfeekamr/trading-bot:${IMAGE_TAG:-latest}
     container_name: trading-bot-rust
     restart: unless-stopped
     env_file: .env.rust
     ports:
-      - "3030:3030"
+      # Loopback only: the API is unauthenticated, so never publish it on the
+      # host's public interfaces (the security group also blocks it). The other
+      # services reach it over the compose network as http://rust-bot:3030.
+      - "127.0.0.1:3030:3030"
     volumes:
       - ./config/strategy.yaml:/app/config/strategy.yaml:ro
       - ./data:/app/data
@@ -20,8 +28,11 @@ services:
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
     healthcheck:
-      test: ["CMD", "test", "-f", "/proc/1/cmdline"]
-      interval: 30s
+      # Real liveness: the HTTP API must answer {"status":"ok"}. curl is
+      # installed in the runtime image (Dockerfile.rust). The deploy waits for
+      # this to report healthy and rolls back if it does not.
+      test: ["CMD-SHELL", "curl -fsS -m 4 http://localhost:3030/api/v1/health | grep -q '\"status\":\"ok\"'"]
+      interval: 10s
       timeout: 5s
       retries: 3
       start_period: 30s
@@ -33,12 +44,22 @@ services:
 
   # ── Python Signal Listener (Telegram → DeepSeek → Rust engine) ──
   signal-listener:
-    image: ghcr.io/tawfeekamr/trading-signal-listener:latest
+    image: ghcr.io/tawfeekamr/trading-signal-listener:${IMAGE_TAG:-latest}
     container_name: trading-signal-listener
     restart: unless-stopped
     depends_on:
       rust-bot:
         condition: service_healthy
+    healthcheck:
+      # The listener has no HTTP port or heartbeat file, so check that the
+      # main process (PID 1, the exec-form ENTRYPOINT) is still the listener
+      # and is not a zombie/stopped. A crash also shows up as a restart, which
+      # the deploy script treats as a failure.
+      test: ["CMD", "python", "-c", "import sys; c=open('/proc/1/cmdline','rb').read(); s=open('/proc/1/stat').read().rsplit(')',1)[1].split()[0]; sys.exit(0 if b'src.run_signal_listener' in c and s not in 'ZTXx' else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     env_file: .env.docker
     environment:
       - EXECUTION_MODE=rust
@@ -60,7 +81,7 @@ services:
   # Keeps the Rust engine's regime cache live so grid/MR consume ML regime
   # labels instead of falling back to None. Paper-gated, no torch.
   regime-pusher:
-    image: ghcr.io/tawfeekamr/trading-signal-listener:latest
+    image: ghcr.io/tawfeekamr/trading-signal-listener:${IMAGE_TAG:-latest}
     container_name: trading-regime-pusher
     restart: unless-stopped
     # Override the image ENTRYPOINT (Dockerfile.hybrid sets
@@ -70,6 +91,13 @@ services:
     depends_on:
       rust-bot:
         condition: service_healthy
+    healthcheck:
+      # Same process-liveness check as signal-listener (no heartbeat exists).
+      test: ["CMD", "python", "-c", "import sys; c=open('/proc/1/cmdline','rb').read(); s=open('/proc/1/stat').read().rsplit(')',1)[1].split()[0]; sys.exit(0 if b'src.ml.regime_pusher' in c and s not in 'ZTXx' else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     environment:
       - RUST_ENGINE_URL=http://rust-bot:3030
       - REGIME_PAIRS=ETH-USDT,BNB-USDT,DOGE-USDT,XRP-USDT

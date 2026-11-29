@@ -2,7 +2,8 @@ name: Rust Replay Backtest + Sweep
 
 # Weekly faithful sweep (grid/trend/swing) behind the OOS gate. Applies winning
 # params to config/strategy.yaml ONLY when decision.apply==true AND not dry-run.
-# A commit to main triggers deploy.yml (live redeploy with new params).
+# After a commit to main this workflow explicitly starts deploy.yml (tests gate
+# it): a push made with GITHUB_TOKEN does NOT trigger other workflows by itself.
 on:
   schedule:
     - cron: '17 4 * * 1'  # weekly Monday ~04:17 UTC (off-round, off-:00)
@@ -19,25 +20,37 @@ on:
         description: "Months of history"
         default: "12"
 
+permissions:
+  contents: read
+
 jobs:
   sweep:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: write  # push the applied config/strategy.yaml to main
+      actions: write   # start deploy.yml after that push (gh workflow run)
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with: { python-version: "3.12" }
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11)
+        with:
+          toolchain: stable
       - name: Build backtest_replay
         run: cargo build --release --manifest-path trading-engine-core/Cargo.toml --bin backtest_replay
       - name: Sweep each engine x pair
         # MR is intentionally NOT swept (disabled 2026-07-02, neg EV; see memory).
+        # Inputs via env (not inline ${{ }}) so they cannot inject shell.
+        env:
+          PAIRS: ${{ inputs.pairs || 'ETHUSDT,BNBUSDT,DOGEUSDT,XRPUSDT' }}
+          MONTHS: ${{ inputs.months || '12' }}
         run: |
           ENGINES="trend grid swing"
-          for PAIR in $(echo "${{ inputs.pairs || 'ETHUSDT,BNBUSDT,DOGEUSDT,XRPUSDT' }}" | tr ',' ' '); do
+          for PAIR in $(echo "$PAIRS" | tr ',' ' '); do
             for ENG in $ENGINES; do
               echo "=== sweep $PAIR $ENG ==="
-              cargo run --release --manifest-path trading-engine-core/Cargo.toml --bin backtest_replay --quiet -- $PAIR ${{ inputs.months || '12' }} $ENG --sweep || echo "  (sweep failed, continuing)"
+              cargo run --release --manifest-path trading-engine-core/Cargo.toml --bin backtest_replay --quiet -- "$PAIR" "$MONTHS" "$ENG" --sweep || echo "  (sweep failed, continuing)"
             done
           done
       - name: Apply gated changes
@@ -50,8 +63,10 @@ jobs:
         # GHA log via `cat`, and carve the trailing JSON into apply_manifest.json
         # so changed-detection can json.load() it cleanly (a bare `| tee` would
         # capture the status prefix and break json.load).
+        env:
+          DRY_RUN: ${{ inputs.dry_run || true }}
         run: |
-          if [ "${{ inputs.dry_run || true }}" = "true" ]; then
+          if [ "$DRY_RUN" = "true" ]; then
             python backtest/apply_sweep.py backtest/results/replay config/strategy.yaml --dry-run > apply_stdout.txt
           else
             python backtest/apply_sweep.py backtest/results/replay config/strategy.yaml --apply > apply_stdout.txt
@@ -59,7 +74,7 @@ jobs:
           cat apply_stdout.txt
           python -c "t=open('apply_stdout.txt').read(); i=t.rfind('\n['); open('apply_manifest.json','w').write(t[i+1:] if i>=0 else '[]')"
           N=$(python -c 'import json; print(len(json.load(open("apply_manifest.json"))))')
-          if [ "${{ inputs.dry_run || true }}" != "true" ] && [ "$N" -gt 0 ]; then
+          if [ "$DRY_RUN" != "true" ] && [ "$N" -gt 0 ]; then
             echo "changed=true" >> $GITHUB_OUTPUT
           else
             echo "changed=false" >> $GITHUB_OUTPUT
@@ -73,21 +88,34 @@ jobs:
           git commit -m "auto(backtest): apply OOS-gated sweep params $(date -u +%F)
           $(python -c 'import json; [print(f"  {c[\"engine\"]}.{c[\"param\"]}: {c[\"from\"]} -> {c[\"to\"]}") for c in json.load(open("apply_manifest.json"))]')
           Co-Authored-By: Claude <noreply@anthropic.com>"
-          git push origin main  # → triggers deploy.yml (live redeploy with new params)
+          git push origin main
+          # A GITHUB_TOKEN push does not trigger other workflows; workflow_dispatch
+          # is the documented exception, so start the deploy explicitly (its
+          # test job still gates the live redeploy with the new params).
+          gh workflow run deploy.yml --ref main
+        env:
+          GH_TOKEN: ${{ github.token }}
       - name: Telegram per-engine verdict
         if: always()
-        env: { TG: "${{ secrets.TELEGRAM_BOT_TOKEN }}", CHAT: "${{ secrets.TELEGRAM_CHAT_ID }}" }
+        # Was a bash syntax error (stray quote after $(...)) plus backticks that
+        # ran the mode text as a command. Real newlines are used because
+        # --data-urlencode would send a literal "%0A".
+        env:
+          TG: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+          MODE: ${{ inputs.dry_run == false && 'APPLY' || 'dry-run' }}
         run: |
           [ -z "$TG" ] && exit 0
-          MSG="📊 *Rust Replay Sweep* (`${{ inputs.dry_run == false && 'APPLY' || 'dry-run' }}`)%0A"
+          MSG="📊 Rust Replay Sweep ($MODE)"
           for f in backtest/results/replay/*_sweep.json; do
             [ -f "$f" ] || continue
-            MSG+="$(python -c "import json; r=json.load(open('$f')); d=r['decision']; print(f\"• {r['engine']}: {'APPLY' if d['apply'] else 'KEEP'} — {', '.join(d['gate_reasons']) or 'all checks pass'}\")")"%0A"
+            LINE=$(python -c 'import json,sys; r=json.load(open(sys.argv[1])); d=r["decision"]; print("• {}: {} — {}".format(r["engine"], "APPLY" if d["apply"] else "KEEP", ", ".join(d["gate_reasons"]) or "all checks pass"))' "$f")
+            MSG+=$'\n'"$LINE"
           done
           curl -s -X POST "https://api.telegram.org/bot$TG/sendMessage" -d chat_id="$CHAT" -d parse_mode=HTML --data-urlencode "text=$MSG" || true
       - name: Upload artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: rust-replay-sweep
           path: |

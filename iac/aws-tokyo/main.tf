@@ -51,6 +51,10 @@ resource "aws_iam_role" "ssm_role" {
   })
 }
 
+# AmazonSSMManagedInstanceCore also grants ssm:GetParameter(s), which the deploy
+# script uses to read /trading-bot/* SecureStrings (default aws/ssm KMS key).
+# If those parameters are ever encrypted with a customer-managed KMS key, add
+# kms:Decrypt on that key to this role.
 resource "aws_iam_role_policy_attachment" "ssm_core" {
   role       = aws_iam_role.ssm_role.name
   policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
@@ -68,24 +72,9 @@ resource "aws_security_group" "bot_sg" {
   description = "No inbound ports - access via Session Manager only"
   vpc_id      = aws_vpc.trading_vpc.id
 
-  # No SSH ingress — Session Manager handles access
-  # Dashboard served via HTTPS through nginx reverse proxy
-
-  # HTTPS for dashboard
-  ingress {
-    from_port   = 443
-    to_port     = 443
-    protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
-
-  # HTTP -> redirect to HTTPS (for certbot + redirect)
-  ingress {
-    from_port   = 80
-    to_port     = 80
-    protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
+  # NO ingress rules at all (matches the live SG since Aug 2026, when 80/443
+  # were revoked). Access is SSM Session Manager / send-command only; the
+  # Rust API (:3030) is unauthenticated and must never be exposed.
 
   # Outbound: Exchange APIs, Docker pulls, Binance WebSocket
   egress {
@@ -110,15 +99,35 @@ data "aws_ami" "amazon_linux_2023" {
 
 resource "aws_instance" "bot_server" {
   ami           = data.aws_ami.amazon_linux_2023.id
-  instance_type = "t3.small"
+  instance_type = "t3a.small" # matches the live instance
   subnet_id     = aws_subnet.public_subnet.id
 
   vpc_security_group_ids = [aws_security_group.bot_sg.id]
   iam_instance_profile   = aws_iam_instance_profile.ssm_profile.name
 
+  # Standard (not unlimited) CPU credits: no surprise surplus-credit charges;
+  # matches the live instance.
+  credit_specification {
+    cpu_credits = "standard"
+  }
+
+  # IMDSv2 only (session tokens required) — blocks SSRF-style credential theft
+  # via the v1 metadata endpoint. Hop limit 2 so containers can still use the
+  # instance role if ever needed.
+  metadata_options {
+    http_endpoint               = "enabled"
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 2
+  }
+
   root_block_device {
     volume_size = 20
     volume_type = "gp3"
+    # NOTE: changing encryption on an existing root volume forces instance
+    # replacement in Terraform. If the live volume is unencrypted, migrate via
+    # snapshot -> encrypted copy (or enable EBS encryption-by-default) instead
+    # of applying this blindly.
+    encrypted = true
   }
 
   # Bootstrap: Docker + Session Manager agent (pre-installed on AL2023)
@@ -139,8 +148,10 @@ resource "aws_instance" "bot_server" {
               curl -SL https://github.com/docker/buildx/releases/download/v0.22.0/docker-buildx-v0.22.0.linux-amd64 -o /usr/local/lib/docker/cli-plugins/docker-buildx
               chmod +x /usr/local/lib/docker/cli-plugins/docker-buildx
 
-              # Install Session Manager plugin
-              yum install -y https://s3.amazonaws.com/session-manager-downloads/plugin/latest/linux_64bit/session-manager-plugin.rpm
+              # Session Manager plugin, pinned (was .../plugin/latest/...). Note the
+              # host itself only needs the SSM *agent* (pre-installed on AL2023);
+              # this client plugin is optional. Bump the version deliberately.
+              yum install -y https://s3.amazonaws.com/session-manager-downloads/plugin/1.2.707.0/linux_64bit/session-manager-plugin.rpm
               EOF
 
   tags = {
