@@ -1,4 +1,5 @@
 pub mod types;
+pub mod client_id;
 pub mod binance_rest;
 pub mod binance_ws;
 pub mod gateio_rest;
@@ -29,6 +30,15 @@ pub trait Connector: Send + Sync {
     /// call (paper: "NAKED SELL" / "UNFUNDED BUY" rejections at fill time).
     /// The engine forwards them to the owning strategy via `on_order_dropped`.
     async fn take_dropped_orders(&self) -> Vec<String> { Vec::new() }
+
+    /// LIVE venues: poll the tracked orders `(engine_tag, symbol, order_id)` and
+    /// return (new fills since the last poll, orders that ended without a full
+    /// fill — cancelled/rejected/expired, orders now fully filled). The paper
+    /// connector fills via `try_fill_at_price` instead, so the default is empty.
+    async fn poll_order_updates(&self, _tracked: &[(String, String, String)])
+        -> (Vec<types::Fill>, Vec<String>, Vec<String>) {
+        (Vec::new(), Vec::new(), Vec::new())
+    }
 
     async fn try_fill_at_price(&self, _symbol: &str, _market_price: f64) -> Vec<types::Fill> {
         Vec::new()

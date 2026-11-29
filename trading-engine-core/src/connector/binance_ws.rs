@@ -79,7 +79,18 @@ impl BinanceWs {
                         // read() eagerly flushes the auto-queued pong (pinned by
                         // ws_client_answers_server_ping_with_pong).
 
-                        while let Some(msg) = read.next().await {
+                        loop {
+                            // A half-open socket can stay silent forever; with depth
+                            // streams updating many times a second, a minute of silence
+                            // means the feed is dead — break and reconnect.
+                            let msg = match tokio::time::timeout(WS_IDLE_TIMEOUT, read.next()).await {
+                                Ok(Some(m)) => m,
+                                Ok(None) => break,
+                                Err(_) => {
+                                    warn!("WebSocket silent for {}s — reconnecting", WS_IDLE_TIMEOUT.as_secs());
+                                    break;
+                                }
+                            };
                             match msg {
                                 Ok(tokio_tungstenite::tungstenite::Message::Text(text)) => {
                                     if let Some(event) = parse_ws_message(&text) {
@@ -151,7 +162,18 @@ impl BinanceWs {
                         // read() eagerly flushes the auto-queued pong (pinned by
                         // ws_client_answers_server_ping_with_pong).
 
-                        while let Some(msg) = read.next().await {
+                        loop {
+                            // A half-open socket can stay silent forever; with depth
+                            // streams updating many times a second, a minute of silence
+                            // means the feed is dead — break and reconnect.
+                            let msg = match tokio::time::timeout(WS_IDLE_TIMEOUT, read.next()).await {
+                                Ok(Some(m)) => m,
+                                Ok(None) => break,
+                                Err(_) => {
+                                    warn!("WebSocket silent for {}s — reconnecting", WS_IDLE_TIMEOUT.as_secs());
+                                    break;
+                                }
+                            };
                             match msg {
                                 Ok(tokio_tungstenite::tungstenite::Message::Text(text)) => {
                                     if let Some(event) = parse_ws_message(&text) {
@@ -187,6 +209,9 @@ impl BinanceWs {
         Ok(rx)
     }
 }
+
+/// No message for this long means the feed is dead (see the read loops).
+const WS_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn parse_ws_message(text: &str) -> Option<WsEvent> {
     let msg: serde_json::Value = serde_json::from_str(text).ok()?;

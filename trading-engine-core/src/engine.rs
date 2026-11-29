@@ -134,12 +134,16 @@ pub struct Engine {
     vetoes: std::collections::VecDeque<serde_json::Value>,
     /// Order ledger file (ORDER_LEDGER_PATH, default data/order_ledger.jsonl).
     ledger_path: std::path::PathBuf,
+    /// Live order poller throttle.
+    last_live_poll: Option<Instant>,
 }
 
 /// How many blocked orders /vetoes remembers.
 const VETO_HISTORY: usize = 50;
 /// Entries are vetoed when the last order-book update is older than this.
 const MAX_BOOK_AGE_MS: i64 = 10_000;
+/// Smallest order value the venue accepts (Binance spot NOTIONAL filter).
+const MIN_ORDER_NOTIONAL: f64 = 5.0;
 
 impl Engine {
     pub fn new(
@@ -192,6 +196,7 @@ impl Engine {
             vetoes: std::collections::VecDeque::new(),
             ledger_path: std::env::var("ORDER_LEDGER_PATH")
                 .unwrap_or_else(|_| "data/order_ledger.jsonl".to_string()).into(),
+            last_live_poll: None,
         };
         // Init signal engine after self.config is set
         engine.signal = engine.config.signal.as_ref().filter(|s| s.enabled).map(|sc| {
@@ -413,6 +418,7 @@ impl Engine {
                             }
                             self.tick_strategies().await?;
                             self.process_paper_fills().await?;
+                            self.poll_live_orders().await?;
                             self.feed_breaker().await;
                         }
                         WsEvent::Kline { symbol, bar, is_closed } => {
@@ -613,7 +619,11 @@ impl Engine {
         }
     }
 
-    async fn place_api_order(&mut self, req: OrderRequest) -> Result<OrderResponse> {
+    async fn place_api_order(&mut self, mut req: OrderRequest) -> Result<OrderResponse> {
+        if let Err(reason) = self.normalize_order(&mut req) {
+            self.record_veto(&req, None, &reason);
+            anyhow::bail!("order blocked: {}", reason);
+        }
         if !req.reduce_only {
             if self.is_price_suspect(&req.symbol) {
                 self.record_veto(&req, None, "price suspect");
@@ -995,7 +1005,14 @@ impl Engine {
 
     async fn submit_orders(&mut self, orders: Vec<OrderRequest>) -> Result<()> {
         let mut placed_any = false;
-        for req in orders {
+        for mut req in orders {
+            if let Err(reason) = self.normalize_order(&mut req) {
+                warn!("Order vetoed (exchange rules): {} {:?} {} — {}", req.symbol, req.side, req.quantity, reason);
+                let owner = req.client_order_id.as_deref().and_then(Self::owner_of_cid);
+                self.record_veto(&req, owner, &reason);
+                if let Some(c) = req.client_order_id.clone() { self.notify_dropped(&c, &format!("vetoed: {}", reason)); }
+                continue;
+            }
             // Reduce-only orders (exits) bypass the halt check so a circuit
             // breaker trip can't trap open positions.
             if !req.reduce_only {
@@ -1531,10 +1548,23 @@ impl Engine {
         for (_ob_symbol, fill) in &fills_by_pair {
             info!("Paper fill: {} {} {} @ ${:.2}",
                 fill.side, fill.quantity, fill.symbol, fill.price);
+        }
+        let fills: Vec<Fill> = fills_by_pair.into_iter().map(|(_, f)| f).collect();
+        // Paper fills are always complete, so the order is consumed.
+        self.route_fills(fills, true).await
+    }
+
+    /// Ledger each fill and hand it to the strategy that placed the order, then
+    /// submit/cancel whatever the strategies return. `consumes_order`: the fill
+    /// completes its order (paper), so forget the order id; live partial fills
+    /// keep it until the poller reports the order done.
+    async fn route_fills(&mut self, fills: Vec<Fill>, consumes_order: bool) -> Result<()> {
+        for fill in &fills {
             self.ledger(serde_json::json!({"event": "filled", "client_order_id": fill.client_order_id,
                 "order_id": fill.order_id, "fill_id": fill.fill_id, "symbol": fill.symbol,
                 "side": format!("{:?}", fill.side), "price": fill.price, "quantity": fill.quantity, "fee": fill.fee}));
         }
+        let fills_by_pair: Vec<(String, Fill)> = fills.into_iter().map(|f| (f.symbol.clone(), f)).collect();
 
         // Dispatch each fill to the strategy that PLACED the order (encoded in
         // client_order_id). Previously routing matched by symbol, which delivered
@@ -1546,9 +1576,11 @@ impl Engine {
         let mut any_fill_removed = false;
         for (_ob_symbol, fill) in &fills_by_pair {
             // A resting order that filled is consumed — drop it from the cancel map.
-            if let Some(cid) = fill.client_order_id.as_deref() {
-                self.placed_orders.remove(cid);
-                any_fill_removed = true;
+            if consumes_order {
+                if let Some(cid) = fill.client_order_id.as_deref() {
+                    self.placed_orders.remove(cid);
+                    any_fill_removed = true;
+                }
             }
             match Self::owner_index(fill) {
                 Some(idx) => {
@@ -1577,6 +1609,70 @@ impl Engine {
         self.submit_orders(all_orders).await?;
         self.process_cancels(all_cancels).await;
 
+        Ok(())
+    }
+
+    /// LIVE only (paper fills via process_paper_fills): every 5 s ask the venue
+    /// about every tracked order and route new fills. There is no user-data
+    /// stream yet; without this, live strategies never received a fill.
+    async fn poll_live_orders(&mut self) -> Result<()> {
+        if self.config.exchange.testnet || self.placed_orders.is_empty() {
+            return Ok(());
+        }
+        if self.last_live_poll.map_or(false, |t| t.elapsed() < Duration::from_secs(5)) {
+            return Ok(());
+        }
+        self.last_live_poll = Some(Instant::now());
+        let tracked: Vec<(String, String, String)> = self.placed_orders.iter()
+            .map(|(tag, (sym, oid))| (tag.clone(), sym.clone(), oid.clone()))
+            .collect();
+        let (fills, dropped, done) = self.connector.poll_order_updates(&tracked).await;
+        for tag in dropped {
+            self.notify_dropped(&tag, "ended without a full fill (cancelled/rejected/expired)");
+        }
+        let mut changed = false;
+        for tag in done {
+            changed |= self.placed_orders.remove(&tag).is_some();
+        }
+        if changed {
+            self.save_placed_orders().await;
+        }
+        if !fills.is_empty() {
+            self.route_fills(fills, false).await?;
+        }
+        Ok(())
+    }
+
+    /// Round an order to the pair's exchange rules before it is checked and
+    /// sent: quantity down to the step size, limit price to the tick size (buys
+    /// down, sells up), and reject anything under the minimum order value. The
+    /// paper book accepted any precision, hiding this until real orders bounced.
+    fn normalize_order(&self, req: &mut OrderRequest) -> std::result::Result<(), String> {
+        let want = pre_trade::norm_symbol(&req.symbol);
+        let Some(pc) = self.config.pairs.values().find(|p| pre_trade::norm_symbol(&p.symbol) == want) else {
+            return Ok(()); // not a configured pair (e.g. an API order) — leave as is
+        };
+        let floor_to = |v: f64, step: f64| if step > 0.0 { (v / step + 1e-9).floor() * step } else { v };
+        let ceil_to = |v: f64, step: f64| if step > 0.0 { (v / step - 1e-9).ceil() * step } else { v };
+        req.quantity = floor_to(req.quantity, pc.step_size);
+        if req.quantity <= 0.0 {
+            return Err(format!("quantity below the {} step size {}", req.symbol, pc.step_size));
+        }
+        if let Some(p) = req.price {
+            if matches!(req.order_type, OrderTypeReq::Limit | OrderTypeReq::LimitMaker) {
+                req.price = Some(match req.side {
+                    crate::models::order::OrderSide::Buy => floor_to(p, pc.tick_size),
+                    crate::models::order::OrderSide::Sell => ceil_to(p, pc.tick_size),
+                });
+            }
+        }
+        if let OrderTypeReq::StopMarket { stop_price } = req.order_type {
+            req.order_type = OrderTypeReq::StopMarket { stop_price: floor_to(stop_price, pc.tick_size) };
+        }
+        let px = req.price.or_else(|| self.mid_for(&req.symbol)).unwrap_or(0.0);
+        if px > 0.0 && req.quantity * px < MIN_ORDER_NOTIONAL {
+            return Err(format!("order value ${:.2} below the ${:.0} minimum", req.quantity * px, MIN_ORDER_NOTIONAL));
+        }
         Ok(())
     }
 
@@ -1787,6 +1883,7 @@ mod tests {
             alert_last_sent: HashMap::new(),
             vetoes: std::collections::VecDeque::new(),
             ledger_path: std::env::temp_dir().join("test_engine_ledger.jsonl"),
+            last_live_poll: None,
         }
     }
     fn test_book(symbol: &str, mid: f64) -> OrderBook {
@@ -2479,5 +2576,33 @@ mod tests {
         assert!(!engine.placed_orders.contains_key("owner:0#grid_BNB-USDT_buy_0"));
         let ledger = std::fs::read_to_string(dir.path().join("ledger.jsonl")).unwrap();
         assert!(ledger.contains("\"event\":\"vetoed\"") && ledger.contains("\"event\":\"dropped\""), "{ledger}");
+    }
+
+    #[tokio::test]
+    async fn orders_are_rounded_to_exchange_rules() {
+        let routing = RoutingCache::new("/tmp/test_engine_round.json", 0);
+        let engine = minimal_engine(vec![], routing);
+        let pc = engine.config.pairs.values().find(|p| p.symbol == "BNB-USDT").expect("BNB-USDT in config").clone();
+        let mut buy = test_order("BNBUSDT", false);
+        buy.quantity = 1.23456789;
+        buy.price = Some(500.0 + pc.tick_size * 0.7);
+        engine.normalize_order(&mut buy).unwrap();
+        let steps = buy.quantity / pc.step_size;
+        assert!((steps - steps.round()).abs() < 1e-6 && buy.quantity <= 1.23456789, "qty on the step grid, rounded down");
+        assert!(buy.price.unwrap() <= 500.0 + pc.tick_size * 0.7 && buy.price.unwrap() >= 500.0 - 1e-9, "buy price rounded down to a tick");
+        let mut sell = test_order("BNBUSDT", true);
+        sell.price = Some(500.0 + pc.tick_size * 0.3);
+        engine.normalize_order(&mut sell).unwrap();
+        assert!((sell.price.unwrap() - (500.0 + pc.tick_size)).abs() < 1e-9, "sell price rounded up to a tick");
+    }
+
+    #[tokio::test]
+    async fn tiny_orders_are_rejected() {
+        let routing = RoutingCache::new("/tmp/test_engine_tiny.json", 0);
+        let engine = minimal_engine(vec![], routing);
+        let mut dust = test_order("BNBUSDT", false);
+        dust.quantity = 0.005; // ~$2.50 at $500
+        let err = engine.normalize_order(&mut dust).unwrap_err();
+        assert!(err.contains("minimum"), "{err}");
     }
 }

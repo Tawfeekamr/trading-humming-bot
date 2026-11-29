@@ -41,7 +41,8 @@ pub struct GateioPerpSource {
 impl GateioPerpSource {
     pub fn new() -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
             base: "https://api.gateio.ws/api/v4".to_string(),
             ttl: Duration::from_secs(5),
             cache: Mutex::new(HashMap::new()),

@@ -40,16 +40,39 @@ pub enum TimeInForceReq {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrderResponse {
-    #[serde(rename = "orderId")]
+    // Binance sends orderId as a NUMBER and price/origQty as STRINGS; strict
+    // String/f64 decoding failed every live order AFTER it was placed.
+    #[serde(rename = "orderId", deserialize_with = "de_string_or_number")]
     pub order_id: String,
     #[serde(rename = "clientOrderId")]
     pub client_order_id: Option<String>,
     pub symbol: String,
     pub side: OrderSide,
+    #[serde(deserialize_with = "de_f64_flexible")]
     pub price: f64,
-    #[serde(rename = "origQty")]
+    #[serde(rename = "origQty", deserialize_with = "de_f64_flexible")]
     pub quantity: f64,
     pub status: OrderStatus,
+}
+
+/// Accept a JSON string or number as a String.
+pub fn de_string_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    match v {
+        serde_json::Value::String(s) => Ok(s),
+        serde_json::Value::Number(n) => Ok(n.to_string()),
+        other => Err(serde::de::Error::custom(format!("expected string or number, got {other}"))),
+    }
+}
+
+/// Accept a JSON number or numeric string as f64.
+pub fn de_f64_flexible<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    match v {
+        serde_json::Value::Number(n) => n.as_f64().ok_or_else(|| serde::de::Error::custom("bad number")),
+        serde_json::Value::String(s) => s.parse::<f64>().map_err(serde::de::Error::custom),
+        other => Err(serde::de::Error::custom(format!("expected number, got {other}"))),
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -64,6 +87,11 @@ pub enum OrderStatus {
     Canceled,
     #[serde(rename = "REJECTED")]
     Rejected,
+    #[serde(rename = "EXPIRED")]
+    Expired,
+    /// Any other venue status (e.g. PENDING_CANCEL, EXPIRED_IN_MATCH).
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
