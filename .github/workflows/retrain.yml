@@ -15,8 +15,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  actions: write   # to start the deploy workflow after a promotion
+  contents: read
 
 concurrency:
   group: retrain
@@ -30,10 +29,13 @@ jobs:
   retrain:
     name: Retrain regime models
     runs-on: ubuntu-latest
+    permissions:
+      contents: write  # commit promoted models
+      actions: write   # to start the deploy workflow after a promotion
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip

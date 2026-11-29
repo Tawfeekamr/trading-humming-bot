@@ -2,7 +2,13 @@
 # Built in GitHub Actions CI and pushed to ghcr.io.
 # EC2 pulls the pre-built image — no local Rust compilation needed.
 
-FROM rust:latest AS builder
+# Pinned (was rust:latest). 1.99 is one release behind current stable, chosen
+# conservatively: CI tests run on `stable`, and a crate in Cargo.lock could need
+# a recent rustc, so do not drop far below stable. The -bookworm variant also
+# matches the debian:bookworm-slim runtime below (same glibc/OpenSSL ABI);
+# rust:latest is now Debian trixie-based, i.e. a newer glibc than the runtime.
+# NOT build-verified at the time of pinning; bump deliberately with Cargo.lock.
+FROM rust:1.99-bookworm AS builder
 
 RUN apt-get update && apt-get install -y pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
 
@@ -29,4 +35,10 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y ca-certificates libssl3 curl && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /build/trading-bot /usr/local/bin/trading-bot
 WORKDIR /app
+# TODO(security): run as a non-root USER. Not done yet because ./data is a
+# bind mount owned by the host user (ec2-user, uid 1000) and files the bot has
+# already written there are root-owned; switching users now would make the
+# engine fail to write its state/journal files. Fix order: chown -R 1000:1000
+# data/ on the host, add `RUN useradd -u 1000 -m bot` + `USER bot` here, redeploy.
+# curl above is required by the compose healthcheck (/api/v1/health).
 CMD ["trading-bot"]
