@@ -185,7 +185,10 @@ pub struct TrendStrategy {
     pending_exit_qty: f64,
     /// Original per-unit stop distance used to backfill migrated target levels.
     position_initial_risk: f64,
-    last_bar_count: usize,
+    /// Timestamp of the last bar fed to the indicators (see GridStrategy):
+    /// detecting new bars by window length froze every indicator once the
+    /// caller's fixed-size window (live 500, replay 200) was full.
+    last_bar_ts: Option<i64>,
     // Capital tracking
     initial_capital: f64,
     realized_pnl: f64,
@@ -245,7 +248,7 @@ impl TrendStrategy {
             entry_attribution: None,
             pending_exit_qty: 0.0,
             position_initial_risk: 0.0,
-            last_bar_count: 0,
+            last_bar_ts: None,
             initial_capital: capital,
             realized_pnl: 0.0,
             last_price: 0.0,
@@ -694,18 +697,20 @@ impl Strategy for TrendStrategy {
         let mut orders = Vec::new();
 
         // Only process NEW bars since last tick (same pattern as GridStrategy)
-        let bars_to_process = if ctx.recent_bars.len() > self.last_bar_count {
-            &ctx.recent_bars[self.last_bar_count..]
-        } else if ctx.recent_bars.len() < self.last_bar_count {
-            &ctx.recent_bars[..] // buffer was reset (e.g. engine restart)
-        } else {
-            &ctx.recent_bars[0..0] // no new bars
+        let bars_to_process: &[Bar] = match self.last_bar_ts {
+            None => &ctx.recent_bars[..],
+            Some(last) => {
+                let start = ctx.recent_bars.partition_point(|b| b.timestamp <= last);
+                &ctx.recent_bars[start..]
+            }
         };
 
         for bar in bars_to_process {
             self.update_indicators(bar);
         }
-        self.last_bar_count = ctx.recent_bars.len();
+        if let Some(b) = ctx.recent_bars.last() {
+            self.last_bar_ts = Some(self.last_bar_ts.map_or(b.timestamp, |t| t.max(b.timestamp)));
+        }
         self.sync_position_slot();
 
         if !self.indicators_ready() {
@@ -1510,7 +1515,7 @@ mod tests {
             let p = 100.0 + (i as f64 * 0.01); // gentle drift, keeps ATR modest
             s.update_indicators(&Bar::new(p - 0.5, p + 0.5, p - 0.25, p, 100.0, 0));
         }
-        s.last_bar_count = 260;
+        s.last_bar_ts = Some(0);
         s
     }
 
@@ -1852,7 +1857,7 @@ mod tests {
             let p = 100.0 * 1.005_f64.powi(i as i32); // smooth compounding uptrend
             s.update_indicators(&Bar::new(p * 0.999, p * 1.001, p * 0.9985, p, 100.0, 0));
         }
-        s.last_bar_count = 260;
+        s.last_bar_ts = Some(0);
         s.position = None; // ignore any stale position file loaded by new()
         s
     }
@@ -2024,7 +2029,7 @@ mod tests {
             let p = 100.0 + (i as f64 * 0.01);
             s.update_indicators(&Bar::new(p - 0.5, p + 0.5, p - 0.25, p, 100.0, 0));
         }
-        s.last_bar_count = 260;
+        s.last_bar_ts = Some(0);
 
         let before = s.realized_pnl;
         let _ = run_tick(&mut s, tick_at(100.0));
@@ -2387,5 +2392,31 @@ mod tests {
         let pos = s.position.as_ref().expect("position must survive");
         assert_eq!(pos.remaining_qty, 10.0);
         assert!((pos.entry_price - 105.0).abs() < 1e-9, "weighted average entry, got {}", pos.entry_price);
+    }
+
+    /// Regression (2026-11-28): with a fixed-size window (live 500, replay 200)
+    /// the length-based new-bar check froze every trend indicator once full.
+    #[test]
+    fn trend_indicators_keep_updating_with_a_fixed_size_sliding_window() {
+        let tg = crate::notifications::TelegramBot::new("", "");
+        let mut s = TrendStrategy::new("SLIDE-USDT", &base_test_config(), tg);
+        s.position = None;
+        let all: Vec<Bar> = (0..400).map(|i| {
+            let c = 100.0 + i as f64 * 0.5;
+            Bar::new(c, c + 0.4, c - 0.4, c, 100.0, 1_700_000_000_000 + i * 3_600_000)
+        }).collect();
+        let window = 60;
+        let mut ema_after_first_window = 0.0;
+        for i in window..=all.len() {
+            let mut ctx = tick_at(all[i - 1].close);
+            ctx.recent_bars = all[i - window..i].to_vec();
+            ctx.replay = true;
+            run_tick(&mut s, ctx);
+            if i == window { ema_after_first_window = s.ema_slow.value(); }
+        }
+        assert_eq!(s.last_bar_ts, Some(all[399].timestamp));
+        assert!(s.ema_slow.value() > ema_after_first_window + 50.0,
+            "slow EMA must follow the rising price after the window is full: {} vs {}",
+            s.ema_slow.value(), ema_after_first_window);
     }
 }

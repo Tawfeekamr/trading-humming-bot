@@ -65,7 +65,11 @@ pub struct GridStrategy {
     choppiness: Choppiness,
     atr: Atr,
     sr: SupportResistance,
-    last_bar_count: usize,
+    /// Timestamp of the last bar fed to the indicators. New bars are detected
+    /// by timestamp, NOT by window length: callers pass a fixed-size window
+    /// (live bar cache 500, replay 200), so once it is full its length never
+    /// grows and a length check froze ADX/CHOP/ATR until the next restart.
+    last_bar_ts: Option<i64>,
     pause_reason: String,
     // Per-level fill cooldown — prevents order churn loop
     // Key: level identity like "buy_2" or "sell_0", Value: epoch millis of fill
@@ -145,7 +149,7 @@ impl GridStrategy {
             choppiness: Choppiness::new(14),
             atr: Atr::new(14),
             sr: SupportResistance::new(50, 0.01),
-            last_bar_count: 0,
+            last_bar_ts: None,
             pause_reason: "Warming up".to_string(),
             diag_price: 0.0,
             diag_rsi: 0.0,
@@ -589,16 +593,15 @@ impl Strategy for GridStrategy {
 
         // Feed new bars to indicator modules (avoid double-counting)
         let mut prev_close: Option<f64> = None;
-        let bars_to_process = if ctx.recent_bars.len() > self.last_bar_count {
-            // Set prev_close from the bar before our window
-            if self.last_bar_count > 0 && self.last_bar_count <= ctx.recent_bars.len() {
-                prev_close = Some(ctx.recent_bars[self.last_bar_count - 1].close);
+        let bars_to_process: &[crate::models::bar::Bar] = match self.last_bar_ts {
+            None => &ctx.recent_bars[..],
+            Some(last) => {
+                let start = ctx.recent_bars.partition_point(|b| b.timestamp <= last);
+                if start > 0 {
+                    prev_close = Some(ctx.recent_bars[start - 1].close);
+                }
+                &ctx.recent_bars[start..]
             }
-            &ctx.recent_bars[self.last_bar_count..]
-        } else if ctx.recent_bars.len() < self.last_bar_count {
-            &ctx.recent_bars[..] // buffer was reset
-        } else {
-            &[][..] // no new bars
         };
 
         for bar in bars_to_process {
@@ -608,7 +611,9 @@ impl Strategy for GridStrategy {
             self.sr.update_bar(bar.open, bar.high, bar.low, bar.close, bar.timestamp);
             prev_close = Some(bar.close);
         }
-        self.last_bar_count = ctx.recent_bars.len();
+        if let Some(b) = ctx.recent_bars.last() {
+            self.last_bar_ts = Some(self.last_bar_ts.map_or(b.timestamp, |t| t.max(b.timestamp)));
+        }
 
         // Get mid price from order book
         let mid_price = match ctx.order_book.mid_price() {
@@ -1558,5 +1563,63 @@ mod tests {
         assert_eq!(value["regime_model_version"], "rf-v1");
         assert_eq!(value["router_engine"], "grid");
         assert_eq!(value["ml_age_ms"], 40);
+    }
+
+    /// Regression (2026-11-28): callers pass a FIXED-size bar window (live bar
+    /// cache 500, replay 200). New bars used to be detected by window length,
+    /// so once the window was full the indicators never updated again.
+    #[tokio::test]
+    async fn indicators_keep_updating_with_a_fixed_size_sliding_window() {
+        use crate::connector::types::OrderBook;
+        use crate::models::bar::Bar;
+        let mut grid = make_grid();
+        let all: Vec<Bar> = (0..300).map(|i| {
+            // trend then range, so ADX and CHOP must move over time
+            let c = if i < 150 { 600.0 + i as f64 } else { 750.0 + if i % 2 == 0 { 3.0 } else { -3.0 } };
+            Bar { timestamp: 1_700_000_000_000 + i * 3_600_000, open: c,
+                  high: c + 4.0, low: c - 4.0, close: c, volume: 1.0 }
+        }).collect();
+        let window = 50;
+        let mut chop_seen = Vec::new();
+        for i in window..=all.len() {
+            let ctx = TickContext {
+                order_book: OrderBook { symbol: "BTC-USDT".into(), bids: vec![], asks: vec![], timestamp: 1 },
+                recent_bars: all[i - window..i].to_vec(), balances: HashMap::new(), open_orders: vec![],
+                regime: None, regime_confidence: 0.0, regime_model_version: None,
+                regime_artifact_sha256: None, regime_feature_contract_hash: None,
+                regime_age_ms: None, router_mode: None, router_action: None,
+                router_engine: None, router_size_mult: None, timestamp: all[i - 1].timestamp,
+                capital: None, replay: true,
+            };
+            grid.on_tick(&ctx).await.unwrap();
+            chop_seen.push(grid.choppiness.value());
+        }
+        // every bar is fed exactly once: 300 bars in total, not just the first window
+        assert_eq!(grid.last_bar_ts, Some(all[299].timestamp));
+        let early = chop_seen[10];
+        let late = *chop_seen.last().unwrap();
+        assert!((late - early).abs() > 5.0,
+            "CHOP must keep moving after the window is full (early {early:.1}, late {late:.1})");
+    }
+
+    #[tokio::test]
+    async fn same_window_twice_does_not_double_count_bars() {
+        use crate::connector::types::OrderBook;
+        use crate::models::bar::Bar;
+        let mut grid = make_grid();
+        let bars: Vec<Bar> = (0..40).map(|i| Bar { timestamp: 1_700_000_000_000 + i * 3_600_000,
+            open: 100.0, high: 101.0 + (i % 3) as f64, low: 99.0, close: 100.0, volume: 1.0 }).collect();
+        let mk = || TickContext {
+            order_book: OrderBook { symbol: "BTC-USDT".into(), bids: vec![], asks: vec![], timestamp: 1 },
+            recent_bars: bars.clone(), balances: HashMap::new(), open_orders: vec![],
+            regime: None, regime_confidence: 0.0, regime_model_version: None,
+            regime_artifact_sha256: None, regime_feature_contract_hash: None,
+            regime_age_ms: None, router_mode: None, router_action: None,
+            router_engine: None, router_size_mult: None, timestamp: 1, capital: None, replay: true,
+        };
+        grid.on_tick(&mk()).await.unwrap();
+        let atr1 = grid.atr.value();
+        grid.on_tick(&mk()).await.unwrap();
+        assert_eq!(grid.atr.value(), atr1, "re-sending the same bars must not feed them again");
     }
 }
