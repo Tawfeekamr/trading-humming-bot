@@ -120,7 +120,9 @@ def test_collect_regime_uses_producer_timestamp_and_metadata(monkeypatch, tmp_pa
     frame = pd.DataFrame(
         {"open": [1.0] * 60, "high": [1.1] * 60, "low": [0.9] * 60,
          "close": [1.05] * 60, "volume": [10.0] * 60},
-        index=pd.date_range("2026-01-01", periods=60, freq="h", tz="UTC"),
+        # fresh bars: the last one closed within the hour (stale bars are skipped)
+        index=pd.date_range(end=pd.Timestamp.now(tz="UTC").floor("h") - pd.Timedelta(hours=1),
+                            periods=60, freq="h"),
     )
     monkeypatch.setattr(regime_pusher, "fetch_klines", lambda *_args: frame)
     monkeypatch.setattr(regime_pusher, "compute_regime", lambda *_args: (1, 0.7))
@@ -130,3 +132,19 @@ def test_collect_regime_uses_producer_timestamp_and_metadata(monkeypatch, tmp_pa
     assert len(updates) == 1
     assert before <= updates[0]["timestamp"] <= after
     assert updates[0]["artifact_sha256"] == hashlib.sha256(b"artifact").hexdigest()
+
+
+def test_collect_regime_skips_stale_bars(monkeypatch, tmp_path):
+    import pandas as pd
+    artifact = tmp_path / "model.pkl"
+    artifact.write_bytes(b"artifact")
+    clf = _Classifier()
+    clf.model_path = str(artifact)
+    stale = pd.DataFrame(
+        {"open": [1.0] * 60, "high": [1.1] * 60, "low": [0.9] * 60, "close": [1.05] * 60, "volume": [10.0] * 60},
+        index=pd.date_range("2026-01-01", periods=60, freq="h", tz="UTC"),
+    )
+    monkeypatch.setattr(regime_pusher, "fetch_klines", lambda *_args: stale)
+    monkeypatch.setattr(regime_pusher, "compute_regime", lambda *_args: (1, 0.7))
+    assert regime_pusher.collect_regime({"ETH-USDT": clf}, _Session([]), "http://engine") == []
+
