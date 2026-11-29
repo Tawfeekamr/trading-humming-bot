@@ -252,6 +252,11 @@ impl std::ops::Deref for PairList {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct GridConfig {
+    /// Run the grid at all. Default true. Off = no grid strategy is created
+    /// (2026-11-30: the corrected replay showed the grid losing on every coin
+    /// in the 2025-26 decline).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub levels: u8,
     pub capital_usdt: f64,
     #[serde(default, alias = "min_usdt_reserve")]

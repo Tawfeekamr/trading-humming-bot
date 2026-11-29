@@ -2,7 +2,7 @@ use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Instant, Duration};
-use tracing::{info, warn, error};
+use tracing::{debug, info, warn, error};
 use tokio::sync::mpsc;
 
 use crate::config::AppConfig;
@@ -132,10 +132,14 @@ pub struct Engine {
     alert_last_sent: HashMap<String, Instant>,
     /// Last orders blocked before reaching the exchange (newest last), for /vetoes.
     vetoes: std::collections::VecDeque<serde_json::Value>,
+    /// Order ledger file (ORDER_LEDGER_PATH, default data/order_ledger.jsonl).
+    ledger_path: std::path::PathBuf,
 }
 
 /// How many blocked orders /vetoes remembers.
 const VETO_HISTORY: usize = 50;
+/// Entries are vetoed when the last order-book update is older than this.
+const MAX_BOOK_AGE_MS: i64 = 10_000;
 
 impl Engine {
     pub fn new(
@@ -186,6 +190,8 @@ impl Engine {
             free_zero_since: None,
             alert_last_sent: HashMap::new(),
             vetoes: std::collections::VecDeque::new(),
+            ledger_path: std::env::var("ORDER_LEDGER_PATH")
+                .unwrap_or_else(|_| "data/order_ledger.jsonl".to_string()).into(),
         };
         // Init signal engine after self.config is set
         engine.signal = engine.config.signal.as_ref().filter(|s| s.enabled).map(|sc| {
@@ -626,6 +632,10 @@ impl Engine {
         let resp = self.connector.place_order(&req).await?;
         info!("API order placed through Engine: {} {} {} @ {}",
             resp.order_id, resp.symbol, resp.quantity, resp.price);
+        self.ledger(serde_json::json!({"event": "placed", "source": "api", "client_order_id": resp.client_order_id,
+            "order_id": resp.order_id, "symbol": resp.symbol, "side": format!("{:?}", req.side),
+            "type": format!("{:?}", req.order_type), "price": req.price, "quantity": req.quantity,
+            "reduce_only": req.reduce_only}));
         if let Some(cid) = &resp.client_order_id {
             self.placed_orders.insert(
                 cid.clone(),
@@ -852,7 +862,26 @@ impl Engine {
 
     /// Feed mark-to-market portfolio equity to the circuit breaker + persist.
     async fn feed_breaker(&mut self) {
-        let balances = self.connector.get_balances().await.unwrap_or_default();
+        // A failed balance read must not be valued as an empty (zero-equity)
+        // account: that trips the breaker, and live mode then refuses to start.
+        let balances = match self.connector.get_balances().await {
+            Ok(b) => b,
+            Err(e) => {
+                warn!("Breaker skipped this tick: balances unavailable ({})", e);
+                return;
+            }
+        };
+        // Holdings in a coin whose price hasn't arrived yet would be valued at 0
+        // and look like a drawdown (e.g. the first ticks after boot).
+        let unpriced: Vec<&String> = balances.iter()
+            .filter(|(a, q)| a.as_str() != "USDT" && **q > 1e-12)
+            .map(|(a, _)| a)
+            .filter(|a| !self.order_books.keys().any(|k| pre_trade::base_asset(k) == **a))
+            .collect();
+        if !unpriced.is_empty() {
+            debug!("Breaker skipped this tick: no price yet for held {:?}", unpriced);
+            return;
+        }
         let equity = Self::portfolio_equity_mtm(&balances, &self.order_books);
         let usdt = balances.get("USDT").copied().unwrap_or(0.0);
         // Capital accounting: equity + USDT + real per-strategy deployed capital.
@@ -923,8 +952,10 @@ impl Engine {
                 }
             }
         }
-        self.risk.record_equity(equity);
-        // Daily reset at UTC midnight.
+        // Daily reset at UTC midnight — BEFORE the drawdown/daily checks, so a
+        // still-breached drawdown re-latches in this same call. (It used to run
+        // after them, leaving the halt cleared until the next feed_breaker, i.e.
+        // one tick in which strategies could open positions during a halt.)
         let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
         if self.risk.circuit_breaker.last_reset_date() != today {
             self.risk.circuit_breaker.set_start_of_day_equity(equity);
@@ -935,6 +966,11 @@ impl Engine {
             // a max-drawdown trip that is still in effect re-latches on the very
             // next check() tick below, so drawdown protection is not weakened.
             self.risk.circuit_breaker.clear_halt();
+        }
+        self.risk.record_equity(equity);
+        let now_halted = self.risk.circuit_breaker.is_halted_raw();
+        if now_halted && !was_halted {
+            self.cancel_entries_on_halt().await;
         }
         // Persist risk state at most every 5s, or immediately when the halt flag
         // changes. feed_breaker runs on every orderbook update (dozens/sec across
@@ -973,12 +1009,14 @@ impl Engine {
                     );
                     let owner = req.client_order_id.as_deref().and_then(Self::owner_of_cid);
                     self.record_veto(&req, owner, "price suspect");
+                    if let Some(c) = req.client_order_id.clone() { self.notify_dropped(&c, "vetoed: price suspect"); }
                     continue;
                 }
                 if let Err(e) = self.risk.check_trading_allowed() {
                     warn!("Order vetoed by risk manager (halted): {}", e);
                     let owner = req.client_order_id.as_deref().and_then(Self::owner_of_cid);
                     self.record_veto(&req, owner, &format!("trading halted: {}", e));
+                    if let Some(c) = req.client_order_id.clone() { self.notify_dropped(&c, "vetoed: trading halted"); }
                     continue;
                 }
             }
@@ -986,6 +1024,7 @@ impl Engine {
             if let Err(reason) = self.pre_trade_check(&req, owner).await {
                 warn!("Order vetoed (pre-trade): {} {:?} {} — {}", req.symbol, req.side, req.quantity, reason);
                 self.record_veto(&req, owner, &reason);
+                if let Some(c) = req.client_order_id.clone() { self.notify_dropped(&c, &format!("vetoed: {}", reason)); }
                 continue;
             }
 
@@ -1001,8 +1040,17 @@ impl Engine {
                         );
                         placed_any = true;
                     }
+                    self.ledger(serde_json::json!({"event": "placed", "client_order_id": resp.client_order_id,
+                        "order_id": resp.order_id, "symbol": resp.symbol, "side": format!("{:?}", req.side),
+                        "type": format!("{:?}", req.order_type), "price": req.price, "quantity": req.quantity,
+                        "reduce_only": req.reduce_only}));
                 }
-                Err(e) => error!("Order failed: {}", e),
+                Err(e) => {
+                    error!("Order failed: {}", e);
+                    if let Some(c) = req.client_order_id.clone() {
+                        self.notify_dropped(&c, &format!("place_failed: {}", e));
+                    }
+                }
             }
         }
         // One write per batch (was one per order: 144 writes in the XRP burst).
@@ -1012,9 +1060,77 @@ impl Engine {
         Ok(())
     }
 
+    /// Append one order-lifecycle event to the order ledger (JSONL): placed,
+    /// vetoed, place_failed, dropped, cancelled, filled. The trade journal only
+    /// holds completed round trips; this keeps every order and fill so history
+    /// can be reconstructed. Path: ORDER_LEDGER_PATH or data/order_ledger.jsonl.
+    fn ledger(&self, mut event: serde_json::Value) {
+        use std::io::Write;
+        event["ts_ms"] = serde_json::json!(chrono::Utc::now().timestamp_millis());
+        let path = &self.ledger_path;
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            Ok(mut f) => { let _ = writeln!(f, "{}", event); }
+            Err(e) => warn!("Order ledger write failed ({}): {}", path.display(), e),
+        }
+    }
+
+    /// An order left the book without a fill: forget it and tell its strategy
+    /// (otherwise e.g. the grid waits for it forever).
+    fn notify_dropped(&mut self, tagged_cid: &str, reason: &str) {
+        self.placed_orders.remove(tagged_cid);
+        if let Some(idx) = Self::owner_of_cid(tagged_cid) {
+            let own = tagged_cid.split_once('#').map(|(_, r)| r).unwrap_or("");
+            if let Some(s) = self.strategies.get_mut(idx) {
+                s.on_order_dropped(own);
+            }
+        }
+        self.ledger(serde_json::json!({"event": "dropped", "client_order_id": tagged_cid, "reason": reason}));
+    }
+
+    /// Breaker just tripped: cancel resting BUY orders (on spot, buys are
+    /// entries; sells close positions and stay). Without this, grid buys placed
+    /// before the trip kept filling after it.
+    async fn cancel_entries_on_halt(&mut self) {
+        let symbols: Vec<String> = self.order_books.keys().cloned().collect();
+        let mut cancelled = 0;
+        for sym in symbols {
+            for o in self.connector.get_open_orders(&sym).await.unwrap_or_default() {
+                if o.side != crate::models::order::OrderSide::Buy {
+                    continue;
+                }
+                if self.connector.cancel_order(&o.symbol, &o.order_id).await.is_ok() {
+                    cancelled += 1;
+                    let tagged = self.placed_orders.iter()
+                        .find(|(_, (_, oid))| *oid == o.order_id)
+                        .map(|(c, _)| c.clone());
+                    match tagged {
+                        Some(c) => self.notify_dropped(&c, "cancelled: circuit breaker halt"),
+                        None => self.ledger(serde_json::json!({"event": "cancelled", "order_id": o.order_id,
+                                                               "reason": "circuit breaker halt"})),
+                    }
+                }
+            }
+        }
+        if cancelled > 0 {
+            warn!("Circuit breaker tripped: cancelled {} resting buy orders", cancelled);
+            self.save_placed_orders().await;
+        }
+    }
+
     /// Owner strategy index from an engine-tagged client id ("owner:2#…").
     fn owner_of_cid(cid: &str) -> Option<usize> {
         cid.strip_prefix("owner:")?.split('#').next()?.parse().ok()
+    }
+
+    /// Milliseconds since the last order-book update for a symbol (None if no book).
+    fn book_age_ms(&self, symbol: &str) -> Option<i64> {
+        let want = pre_trade::norm_symbol(symbol);
+        self.order_books.iter()
+            .find(|(k, _)| pre_trade::norm_symbol(k) == want)
+            .map(|(_, ob)| chrono::Utc::now().timestamp_millis() - ob.timestamp)
     }
 
     /// Mid price for a symbol in either form ("XRP-USDT" / "XRPUSDT").
@@ -1030,8 +1146,21 @@ impl Engine {
     /// validation, so a protective sell is never blocked by an entry limit.
     async fn pre_trade_check(&mut self, req: &OrderRequest, owner: Option<usize>) -> std::result::Result<(), String> {
         crate::connector::paper::validate_order(req).map_err(|e| e.to_string())?;
+        // On spot nothing is ever short, so a "reduce-only" BUY can't reduce
+        // anything — it is an entry wearing the exit flag to skip every check
+        // below (and the halt). Only allowed when trend shorts are enabled.
+        if req.reduce_only && req.side == crate::models::order::OrderSide::Buy && !self.config.trend.trade_shorts {
+            return Err("reduce-only BUY is not valid on spot".to_string());
+        }
         if req.reduce_only {
             return Ok(());
+        }
+        // Entries must not be priced off a stale book (half-open socket, feed
+        // stall): veto if the last book update is older than MAX_BOOK_AGE_MS.
+        if let Some(age) = self.book_age_ms(&req.symbol) {
+            if age > MAX_BOOK_AGE_MS {
+                return Err(format!("price feed for {} is stale ({} s old)", req.symbol, age / 1000));
+            }
         }
         let lim = self.pre_trade_limits;
         let mid = self.mid_for(&req.symbol);
@@ -1197,6 +1326,9 @@ impl Engine {
 
     /// Remember a blocked order for /vetoes (bounded history).
     fn record_veto(&mut self, req: &OrderRequest, owner: Option<usize>, reason: &str) {
+        self.ledger(serde_json::json!({"event": "vetoed", "client_order_id": req.client_order_id,
+            "symbol": req.symbol, "side": format!("{:?}", req.side), "quantity": req.quantity,
+            "price": req.price, "reason": reason}));
         let source = match owner.and_then(|i| self.strategies.get(i)) {
             Some(s) => format!("{} {}", s.name(), s.trading_pair()),
             None => "api/signal".to_string(),
@@ -1227,6 +1359,8 @@ impl Engine {
                     Ok(()) => {
                         self.placed_orders.remove(&tagged);
                         any_removed = true;
+                        self.ledger(serde_json::json!({"event": "cancelled", "client_order_id": tagged,
+                            "order_id": order_id, "symbol": symbol, "reason": "strategy request"}));
                     }
                     Err(e) => warn!("Cancel failed for {} ({}): {}", symbol, cid, e),
                 }
@@ -1384,6 +1518,12 @@ impl Engine {
             }
         }
 
+        // Orders the paper exchange rejected at fill time (naked sell / unfunded
+        // buy) — tell their strategies, even on ticks with no fills.
+        for cid in self.connector.take_dropped_orders().await {
+            self.notify_dropped(&cid, "rejected at fill time");
+        }
+
         if fills_by_pair.is_empty() {
             return Ok(());
         }
@@ -1391,6 +1531,9 @@ impl Engine {
         for (_ob_symbol, fill) in &fills_by_pair {
             info!("Paper fill: {} {} {} @ ${:.2}",
                 fill.side, fill.quantity, fill.symbol, fill.price);
+            self.ledger(serde_json::json!({"event": "filled", "client_order_id": fill.client_order_id,
+                "order_id": fill.order_id, "fill_id": fill.fill_id, "symbol": fill.symbol,
+                "side": format!("{:?}", fill.side), "price": fill.price, "quantity": fill.quantity, "fee": fill.fee}));
         }
 
         // Dispatch each fill to the strategy that PLACED the order (encoded in
@@ -1643,6 +1786,7 @@ mod tests {
             free_zero_since: None,
             alert_last_sent: HashMap::new(),
             vetoes: std::collections::VecDeque::new(),
+            ledger_path: std::env::temp_dir().join("test_engine_ledger.jsonl"),
         }
     }
     fn test_book(symbol: &str, mid: f64) -> OrderBook {
@@ -1657,7 +1801,8 @@ mod tests {
     fn test_order(symbol: &str, reduce_only: bool) -> OrderRequest {
         OrderRequest {
             symbol: symbol.into(),
-            side: OrderSide::Buy,
+            // On spot an exit is a SELL; a reduce-only BUY is rejected.
+            side: if reduce_only { OrderSide::Sell } else { OrderSide::Buy },
             order_type: OrderTypeReq::Limit,
             price: Some(500.0),
             quantity: 1.0,
@@ -2294,5 +2439,45 @@ mod tests {
         let msgs = bad["findings"].to_string();
         assert!(msgs.contains("untracked") && msgs.contains("of equity"), "{msgs}");
         assert_eq!(bad["assets"][0]["asset"], "XRP");
+    }
+
+    #[tokio::test]
+    async fn reduce_only_buy_is_rejected_on_spot() {
+        let routing = RoutingCache::new("/tmp/test_engine_ro_buy.json", 0);
+        let mut engine = minimal_engine(vec![], routing);
+        let mut req = test_order("BNBUSDT", true);
+        req.side = OrderSide::Buy;
+        let err = engine.pre_trade_check(&req, None).await.unwrap_err();
+        assert!(err.contains("reduce-only BUY"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn entries_are_vetoed_on_a_stale_book() {
+        let routing = RoutingCache::new("/tmp/test_engine_stale.json", 0);
+        let mut engine = minimal_engine(vec![], routing);
+        let mut book = test_book("BNB-USDT", 580.0);
+        book.timestamp = chrono::Utc::now().timestamp_millis() - 60_000;
+        engine.order_books.insert("BNB-USDT".into(), book);
+        let err = engine.pre_trade_check(&test_order("BNBUSDT", false), None).await.unwrap_err();
+        assert!(err.contains("stale"), "{err}");
+        // exits still go through
+        assert!(engine.pre_trade_check(&test_order("BNBUSDT", true), None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn vetoed_strategy_order_is_reported_dropped_and_ledgered() {
+        let dir = tempfile::tempdir().unwrap();
+        let routing = RoutingCache::new("/tmp/test_engine_drop.json", 0);
+        let mut engine = minimal_engine(vec![], routing);
+        engine.ledger_path = dir.path().join("ledger.jsonl");
+        engine.connector = Arc::new(crate::connector::paper::PaperTradeConnector::new(HashMap::new()));
+        // unfunded buy → pre-trade veto
+        let mut req = test_order("BNBUSDT", false);
+        req.client_order_id = Some("owner:0#grid_BNB-USDT_buy_0".into());
+        engine.placed_orders.insert("owner:0#grid_BNB-USDT_buy_0".into(), ("BNBUSDT".into(), "x".into()));
+        engine.submit_orders(vec![req]).await.unwrap();
+        assert!(!engine.placed_orders.contains_key("owner:0#grid_BNB-USDT_buy_0"));
+        let ledger = std::fs::read_to_string(dir.path().join("ledger.jsonl")).unwrap();
+        assert!(ledger.contains("\"event\":\"vetoed\"") && ledger.contains("\"event\":\"dropped\""), "{ledger}");
     }
 }

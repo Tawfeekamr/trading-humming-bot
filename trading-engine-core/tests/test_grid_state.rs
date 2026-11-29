@@ -5,6 +5,7 @@ use trading_engine_core::strategy::Strategy;
 
 fn cfg() -> GridConfig {
     GridConfig {
+        enabled: true,
         levels: 5,
         capital_usdt: 10000.0,
         min_reserve: 100.0,

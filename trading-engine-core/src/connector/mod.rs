@@ -25,6 +25,11 @@ pub trait Connector: Send + Sync {
     /// Attempt to fill open paper orders for `symbol` at the given market price.
     /// Only orders matching `symbol` are evaluated — orders for other pairs must
     /// not fill against this price. Default: no-op (real exchanges fill server-side).
+    /// Client ids of orders the venue dropped without a fill since the last
+    /// call (paper: "NAKED SELL" / "UNFUNDED BUY" rejections at fill time).
+    /// The engine forwards them to the owning strategy via `on_order_dropped`.
+    async fn take_dropped_orders(&self) -> Vec<String> { Vec::new() }
+
     async fn try_fill_at_price(&self, _symbol: &str, _market_price: f64) -> Vec<types::Fill> {
         Vec::new()
     }

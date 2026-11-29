@@ -98,6 +98,12 @@ pub trait Strategy: Send {
     /// inventory). Used by the hourly reconciliation to spot orphaned or
     /// phantom inventory. Default 0 for strategies that hold nothing.
     fn tracked_base_qty(&self) -> f64 { 0.0 }
+    /// The engine dropped one of this strategy's orders without a fill: vetoed
+    /// before reaching the exchange, rejected by it (e.g. paper "NAKED SELL"),
+    /// or cancelled because the circuit breaker tripped. `client_order_id` is
+    /// the id the strategy set (owner tag stripped). Strategies that wait for
+    /// an order's fill must forget it here, or they wait forever.
+    fn on_order_dropped(&mut self, _client_order_id: &str) {}
 }
 
 #[cfg(test)]

@@ -33,7 +33,7 @@ use anyhow::Result;
 use serde::{Serialize, Deserialize};
 use std::fs;
 use std::sync::Arc;
-use tracing::{warn, debug};
+use tracing::{info, warn, debug};
 use crate::connector::perp_price::PerpPriceSource;
 
 /// Direction from EMA cross + price position.
@@ -658,6 +658,13 @@ impl Strategy for TrendStrategy {
 
     fn pending_cancels(&mut self) -> Vec<String> {
         std::mem::take(&mut self.cancel_queue)
+    }
+
+    fn on_order_dropped(&mut self, client_order_id: &str) {
+        if self.pending_entry.is_some() && self.is_entry_cid(client_order_id) {
+            info!("[{}] Entry order {} dropped without a fill — clearing it", self.pair, client_order_id);
+            self.clear_pending_entry();
+        }
     }
 
     fn tracked_base_qty(&self) -> f64 {
@@ -2418,5 +2425,15 @@ mod tests {
         assert!(s.ema_slow.value() > ema_after_first_window + 50.0,
             "slow EMA must follow the rising price after the window is full: {} vs {}",
             s.ema_slow.value(), ema_after_first_window);
+    }
+
+    #[test]
+    fn dropped_entry_clears_pending_and_allows_a_new_entry() {
+        let last = 100.0 * 1.005_f64.powi(259);
+        let mut s = uptrend_strategy();
+        let cid = entries(&run_tick(&mut s, tick_at(last)))[0].client_order_id.clone().unwrap();
+        s.on_order_dropped(&format!("owner:2#{cid}"));
+        assert!(s.pending_entry.is_none() && s.deployed_capital() == 0.0);
+        assert_eq!(entries(&run_tick(&mut s, tick_at(last))).len(), 1, "can enter again");
     }
 }

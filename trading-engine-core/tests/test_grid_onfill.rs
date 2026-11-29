@@ -7,6 +7,7 @@ use trading_engine_core::models::order::OrderSide;
 
 fn grid_cfg() -> GridConfig {
     GridConfig {
+        enabled: true,
         levels: 5,
         capital_usdt: 10000.0,
         min_reserve: 100.0,

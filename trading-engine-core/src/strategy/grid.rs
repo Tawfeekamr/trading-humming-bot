@@ -8,6 +8,9 @@ use crate::notifications::TelegramBot;
 use tracing::{info, debug, warn};
 
 const MIN_NOTIONAL: f64 = 5.0;
+/// Minimum distance between grid levels as a fraction of price: a round trip
+/// costs ~0.2% in fees, so levels closer than 0.3% can't make money.
+const MIN_LEVEL_SPACING_PCT: f64 = 0.003;
 const SIZE_FACTOR: f64 = 0.08;
 
 #[derive(Debug, Clone)]
@@ -221,6 +224,11 @@ impl GridStrategy {
     pub fn realized_pnl(&self) -> f64 { self.total_pnl }
     pub fn peak_equity_pub(&self) -> f64 { self.peak_equity }
     pub fn set_level_cooldown(&mut self, level: String, ts: i64) { self.level_cooldowns.insert(level, ts); }
+    /// Test helper: pretend the grid holds `qty` coins bought for `cost` USDT.
+    pub fn set_inventory_for_test(&mut self, qty: f64, cost: f64) {
+        self.inventory_qty = qty;
+        self.inventory_cost = cost;
+    }
     pub fn has_level_cooldown(&self, level: &str) -> bool { self.level_cooldowns.contains_key(level) }
 
     /// True when accumulated inventory notional (qty × price) has reached the
@@ -294,10 +302,15 @@ impl GridStrategy {
             }
         }
 
-        // Generate sell levels with uniform allocation
+        // Generate sell levels with uniform allocation, but never more than the
+        // inventory actually held: grid sells close inventory (spot, reduce-only).
+        // Sized from capital alone, a grid with no coins placed sells the
+        // exchange rejects ("NAKED SELL"), and the rejected ids then pinned
+        // `pending_count > 0` so the grid stopped placing orders (2026-11-30 audit).
         let mut sell_levels = Vec::new();
         let sell_capital = available * 0.6;
         let base_sell_value = sell_capital / self.config.levels as f64;
+        let mut inventory_left = self.inventory_qty.max(0.0);
 
         for i in 0..self.config.levels {
             let mut price = round_down(bb_center + sell_spacing * (i + 1) as f64, self.tick_size);
@@ -315,9 +328,10 @@ impl GridStrategy {
                 }
             }
 
-            let quantity = round_down(base_sell_value / price, self.step_size);
+            let quantity = round_down((base_sell_value / price).min(inventory_left), self.step_size);
 
             if price * quantity >= MIN_NOTIONAL {
+                inventory_left -= quantity;
                 sell_levels.push(GridLevel {
                     price,
                     quantity,
@@ -571,6 +585,15 @@ impl Strategy for GridStrategy {
     fn deployed_capital(&self) -> f64 { self.inventory_cost }
     fn tracked_base_qty(&self) -> f64 { self.inventory_qty.max(0.0) }
 
+    fn on_order_dropped(&mut self, client_order_id: &str) {
+        let ours = client_order_id.rsplit_once('#').map(|(_, r)| r).unwrap_or(client_order_id);
+        let before = self.orders.len();
+        self.orders.retain(|_, o| o.order_id != ours);
+        if self.orders.len() != before {
+            info!("[{}] Grid order {} dropped without a fill — no longer waiting for it", self.pair, ours);
+        }
+    }
+
     async fn on_tick(&mut self, ctx: &TickContext) -> Result<Vec<OrderRequest>> {
         // Track bar availability for diagnostics (before any early return)
         self.diag_bars_count = ctx.recent_bars.len();
@@ -717,6 +740,23 @@ impl Strategy for GridStrategy {
         // Generate orders only if we don't already have pending grid orders
         let pending_count = self.orders.len();
         if pending_count > 0 {
+            return Ok(Vec::new());
+        }
+
+        // Fee floor on the spacing the grid will ACTUALLY use. The activation
+        // gate checks NATR × multiplier, but the real spacing is capped by the
+        // Bollinger band (and sells use 0.75×), so a narrow band could place
+        // levels closer than a round trip's fees.
+        let min_spacing = MIN_LEVEL_SPACING_PCT * center;
+        if layout.buy_spacing < min_spacing || layout.sell_spacing < min_spacing {
+            let reason = format!(
+                "Level spacing too thin for fees: buy {:.3}% / sell {:.3}% < {:.1}%",
+                layout.buy_spacing / center * 100.0, layout.sell_spacing / center * 100.0,
+                MIN_LEVEL_SPACING_PCT * 100.0);
+            if self.pause_reason != reason {
+                debug!("[{}] {}", self.pair, reason);
+                self.pause_reason = reason;
+            }
             return Ok(Vec::new());
         }
 
@@ -1029,6 +1069,7 @@ mod tests {
 
     fn test_config() -> GridConfig {
         GridConfig {
+            enabled: true,
             levels: 5,
             capital_usdt: 10000.0,
             min_reserve: 500.0,
@@ -1327,7 +1368,8 @@ mod tests {
         let mut grid = make_grid();
         let bars: Vec<Bar> = (0..500).map(|i| {
             let base = if i < 380 { 620.0 } else { 551.0 }; // settled at 551 for 120 bars
-            let c = if i % 2 == 0 { base + 2.0 } else { base - 2.0 };
+            // ±8 swings: wide enough that level spacing clears the 0.3% fee floor
+            let c = if i % 2 == 0 { base + 8.0 } else { base - 8.0 };
             Bar { timestamp: 1_700_000_000_000 + i * 3_600_000, open: base,
                   high: c + 6.0, low: c - 6.0, close: c, volume: 1.0 }
         }).collect();
@@ -1621,5 +1663,27 @@ mod tests {
         let atr1 = grid.atr.value();
         grid.on_tick(&mk()).await.unwrap();
         assert_eq!(grid.atr.value(), atr1, "re-sending the same bars must not feed them again");
+    }
+
+    #[test]
+    fn sells_never_exceed_inventory_held() {
+        let mut grid = make_grid();
+        grid.granted_capital = 20_000.0;
+        grid.inventory_qty = 0.0;
+        let none = grid.calculate_levels(100.0, 2.0, 90.0, 110.0);
+        assert!(none.sell_levels.is_empty(), "no coins held → no sells");
+        grid.inventory_qty = 30.0;
+        let some = grid.calculate_levels(100.0, 2.0, 90.0, 110.0);
+        let total: f64 = some.sell_levels.iter().map(|l| l.quantity).sum();
+        assert!(total <= 30.0 + 1e-9 && total > 0.0, "sells capped at inventory, got {total}");
+    }
+
+    #[test]
+    fn dropped_order_releases_the_pending_guard() {
+        let mut grid = make_grid();
+        grid.orders.insert("grid_BTC-USDT_sell_0".into(), GridOrder { order_id: "grid_BTC-USDT_sell_0".into() });
+        grid.on_order_dropped("owner:0#grid_BTC-USDT_sell_0");
+        assert!(grid.orders.is_empty(), "a rejected sell must not pin pending_count");
+        grid.on_order_dropped("owner:0#something_else"); // unknown id: no panic
     }
 }

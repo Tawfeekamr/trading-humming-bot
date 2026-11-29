@@ -82,6 +82,9 @@ pub struct PaperTradeEngine {
     /// Buys weight into it (fees capitalize); sells draw it down. Backs the
     /// unrealised-PnL half of the invariant bound.
     cost_basis: HashMap<String, (f64, f64)>,
+    /// Client ids of orders rejected at fill time since the last
+    /// `take_dropped_orders` (so the engine can tell the owning strategy).
+    dropped: Vec<String>,
 }
 
 impl PaperTradeEngine {
@@ -98,6 +101,7 @@ impl PaperTradeEngine {
             maker_fee_bps: 10.0, // 0.1%
             realized_pnl: 0.0,
             cost_basis: HashMap::new(),
+            dropped: Vec::new(),
         }
     }
 
@@ -226,6 +230,7 @@ impl PaperTradeEngine {
                              (order {}, client_order_id={:?}, reduce_only={})",
                             order.quantity, base, base_bal, order.id, order.client_order_id, order.reduce_only
                         );
+                        if let Some(cid) = &order.client_order_id { self.dropped.push(cid.clone()); }
                         continue; // drop: a sell with no base can never fill
                     }
                     if order.quantity > base_bal + 1e-12 {
@@ -271,6 +276,7 @@ impl PaperTradeEngine {
                             fill_qty, base, fill_qty * unit_cost, quote, quote_bal,
                             order.id, order.client_order_id, order.reduce_only
                         );
+                        if let Some(cid) = &order.client_order_id { self.dropped.push(cid.clone()); }
                         continue; // drop: a buy with no cash can never fill
                     }
                     if fill_qty * unit_cost > quote_bal + 1e-9 {
@@ -520,6 +526,11 @@ impl crate::connector::Connector for PaperTradeConnector {
         };
         self.persist_state()?;
         Ok(cancelled)
+    }
+
+    async fn take_dropped_orders(&self) -> Vec<String> {
+        let mut engine = self.engine.lock().unwrap();
+        std::mem::take(&mut engine.dropped)
     }
 
     async fn get_balances(&self) -> anyhow::Result<std::collections::HashMap<String, f64>> {

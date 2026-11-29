@@ -4,6 +4,7 @@ use trading_engine_core::config::GridConfig;
 
 fn default_grid_config() -> GridConfig {
     GridConfig {
+        enabled: true,
         levels: 5,
         capital_usdt: 500.0,
         min_reserve: 50.0,
@@ -30,12 +31,20 @@ fn isolated_state_dir() -> String {
 #[test]
 fn test_calculate_grid_levels() {
     let config = default_grid_config();
-    let strategy = GridStrategy::new_with_state_dir("BTCUSDT", &config, 0.01, 0.00001, &isolated_state_dir(), TelegramBot::disabled());
+    let mut strategy = GridStrategy::new_with_state_dir("BTCUSDT", &config, 0.01, 0.00001, &isolated_state_dir(), TelegramBot::disabled());
 
+    // Sells close inventory: a grid holding nothing places no sells.
+    let empty = strategy.calculate_levels(50000.0, 500.0, 48000.0, 52000.0);
+    assert!(!empty.buy_levels.is_empty());
+    assert!(empty.sell_levels.is_empty(), "no coins held → no sell levels");
+
+    strategy.set_inventory_for_test(1.0, 50_000.0);
     let layout = strategy.calculate_levels(50000.0, 500.0, 48000.0, 52000.0);
 
     assert!(!layout.buy_levels.is_empty());
     assert!(!layout.sell_levels.is_empty());
+    let sell_qty: f64 = layout.sell_levels.iter().map(|l| l.quantity).sum();
+    assert!(sell_qty <= 1.0 + 1e-9, "sells never exceed the 1.0 held, got {sell_qty}");
     assert!(layout.buy_levels.len() <= config.levels as usize);
     assert!(layout.sell_levels.len() <= config.levels as usize);
 

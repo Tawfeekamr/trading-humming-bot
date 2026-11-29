@@ -31,11 +31,16 @@ async fn async_main() -> Result<()> {
     let telegram_chat_id = std::env::var(&config.telegram.chat_id_env).unwrap_or_default();
 
     // Extract strategy config before moving config into engine
-    let pair_configs: Vec<(String, trading_engine_core::config::PairConfig)> = config.pairs
+    // Sorted: config.pairs is a HashMap, whose iteration order is randomised
+    // per process. Strategies are indexed in this order and orders are tagged
+    // with that index, so an unsorted order mapped a strategy's orders to a
+    // different strategy after a restart (2026-11-30 audit).
+    let mut pair_configs: Vec<(String, trading_engine_core::config::PairConfig)> = config.pairs
         .iter()
         .filter(|(_, pc)| pc.enabled)
         .map(|(s, pc)| (s.clone(), pc.clone()))
         .collect();
+    pair_configs.sort_by(|a, b| a.0.cmp(&b.0));
     let grid_cfg = config.grid.clone();
     let trend_cfg = config.trend.clone();
 
@@ -126,15 +131,17 @@ async fn async_main() -> Result<()> {
         std::collections::HashSet::<String>::new(),
     ));
     for (symbol, pc) in &pair_configs {
-        // Grid strategy per pair
-        let grid = trading_engine_core::strategy::grid::GridStrategy::new(
-            symbol,
-            &grid_cfg,
-            pc.tick_size,
-            pc.step_size,
-            telegram.clone_for_signal(),
-        );
-        engine.add_strategy(Box::new(grid));
+        // Grid strategy per pair (unless switched off with grid.enabled: false)
+        if grid_cfg.enabled {
+            let grid = trading_engine_core::strategy::grid::GridStrategy::new(
+                symbol,
+                &grid_cfg,
+                pc.tick_size,
+                pc.step_size,
+                telegram.clone_for_signal(),
+            );
+            engine.add_strategy(Box::new(grid));
+        }
 
         // Trend strategy per pair — only on configured pairs (empty = all).
         // Live P&L showed trend's edge is coin-specific (BNB +$569, DOGE +$43,

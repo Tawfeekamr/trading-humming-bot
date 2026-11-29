@@ -84,6 +84,9 @@ routing:
   bar_seconds: 3600
 # ── Grid Parameters ───────────────────────────────────────────────
 grid:
+  enabled: false              # OFF 2026-11-30: the corrected replay (frozen-indicator + naked-sell fixes)
+                              # showed the grid losing on every coin in the 2025-26 decline
+                              # (docs/ml/GRID_TREND_REPLAY_FIXED.md). Set true to run it again.
   levels: 5                   # Claude: 5 is fine — activation logic matters more than count
   capital_usdt: 40000         # grid's slice = capital.budgets.grid (layout budget + request desire)
   min_usdt_reserve: 100       # Always keep this in reserve
