@@ -1,6 +1,11 @@
 # 23 — Scout Bot: Design & Implementation Plan
 
 **Status:** Phase 0 done (rules fixed in `docs/scout/PREREGISTRATION.md` — that file wins where it differs from this one) · **Phase 1 done: NO-GO for both detectors** (`docs/scout/PHASE1_CONCLUSION.md`) · **v2 short-only test: NO-GO** (`docs/scout/SHORT_ONLY_CONCLUSION.md`) — TA-breakout family closed · **v3 funding/OI test: NO-GO** (`docs/scout/FUNDING_CONCLUSION.md`) — **project stopped**, no detector passed · **Date:** 2026-11-28
+**Update 2026-11-30:** owner chose a **paper-only forward test** of the v2 short-only
+detector anyway (`docs/scout/PREREGISTRATION_FORWARD.md`). It runs as its own `scout-bot`
+container with its own $10k paper book and simulated fills from the backtest code — it does
+**not** go through the SignalEngine (that path can't apply the tested rules: shared 2-position
+cap, no 72h exit, no correlation cap, mark-price fills, DeepSeek-only input).
 **One line:** a bot that scans many coins, reads the overall market, writes its own
 trade signals, and sends them through the trade executor we already have.
 

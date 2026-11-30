@@ -176,6 +176,7 @@ class TelegramCommandHandler:
             "<b>Signal:</b> /signal_status /signal_pnl /signal_history "
             "/signal_channels /signal_pause /signal_resume /signal_close /signal_inject\n"
             "<b>Futures:</b> /futures_status /futures_pnl\n"
+            "<b>Scout (paper):</b> /scout\n"
         )
 
     # ── HTTP helpers (plain http.client, no asyncio) ────────────────
@@ -294,6 +295,7 @@ class TelegramCommandHandler:
             "signal_pnl": self._cmd_signal_pnl,
             "futures_status": self._cmd_futures_status,
             "futures_pnl": self._cmd_futures_pnl,
+            "scout": self._cmd_scout,
             "capital": self._cmd_capital,
             # Safety checks (order-path hardening, 2026-11-28)
             "book_check": self._cmd_book_check,
@@ -1536,6 +1538,9 @@ class TelegramCommandHandler:
             "/futures_status — Futures engine status & positions\n"
             "/futures_pnl — Futures P&L report\n"
             "•••\n"
+            "<b>Scout (paper):</b>\n"
+            "/scout — Scout paper forward-test book\n"
+            "•••\n"
             "/help — This message",
             parse_mode="HTML"
         )
@@ -1707,6 +1712,14 @@ class TelegramCommandHandler:
                     reason = (p.get("exit_reason") or "")[:18]
                     lines.append(f"  {sym}: ${pnl:+.2f} ({reason})")
             update.message.reply_text("\n".join(lines), parse_mode="HTML")
+        except Exception as e:
+            update.message.reply_text(f"⚠️ Error: {e}")
+
+    def _cmd_scout(self, update, context):
+        try:
+            logger.info("Telegram /scout received")
+            from src.scout.report import scout_report
+            update.message.reply_text(scout_report(), parse_mode="HTML")
         except Exception as e:
             update.message.reply_text(f"⚠️ Error: {e}")
 
