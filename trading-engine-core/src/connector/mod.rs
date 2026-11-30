@@ -46,9 +46,11 @@ pub trait Connector: Send + Sync {
 
     /// Paper-mode boot reconciliation: fund a position whose base inventory was
     /// wiped by a paper restart (see `Engine::reconcile_signal_positions`).
-    /// Returns the quantity actually funded. Default: no-op — live books
+    /// `already_reconstructed` is base this boot pass has already funded for
+    /// the same coin (another position on it), so the idempotence check counts
+    /// it. Returns the quantity actually funded. Default: no-op — live books
     /// persist balances at the exchange and never need reconstruction.
-    async fn fund_reconstructed_position(&self, _symbol: &str, _qty: f64, _entry_price: f64) -> Result<f64> {
+    async fn fund_reconstructed_position(&self, _symbol: &str, _qty: f64, _entry_price: f64, _already_reconstructed: f64) -> Result<f64> {
         Ok(0.0)
     }
 

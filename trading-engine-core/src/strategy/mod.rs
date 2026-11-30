@@ -104,6 +104,11 @@ pub trait Strategy: Send {
     /// the id the strategy set (owner tag stripped). Strategies that wait for
     /// an order's fill must forget it here, or they wait forever.
     fn on_order_dropped(&mut self, _client_order_id: &str) {}
+    /// An open spot LONG this strategy restored from disk, as
+    /// `(remaining_qty, entry_price)`. A paper restart reseeds the book (all
+    /// USDT), so the engine re-funds this base at boot; otherwise the first
+    /// exit is rejected as a naked sell. Default None (nothing persisted).
+    fn persisted_long(&self) -> Option<(f64, f64)> { None }
 }
 
 #[cfg(test)]

@@ -319,6 +319,13 @@ impl Engine {
                 };
                 Self::reconcile_signal_positions(self.connector.as_ref(), &positions).await;
             }
+            // Strategy-held longs (trend saves its position to disk; the paper
+            // book does not survive the restart). Without this the first exit
+            // after every deploy is rejected as a naked sell (30 Nov 2026, DOGE).
+            let held: Vec<(String, f64, f64)> = self.strategies.iter()
+                .filter_map(|s| s.persisted_long().map(|(q, e)| (s.trading_pair().to_string(), q, e)))
+                .collect();
+            Self::reconcile_strategy_longs(self.connector.as_ref(), &held).await;
         }
         let boot_balances = self.connector.get_balances().await.unwrap_or_default();
         let boot_equity = Self::portfolio_equity_mtm(&boot_balances, &self.order_books);
@@ -855,7 +862,7 @@ impl Engine {
             if remaining <= 1e-12 {
                 continue;
             }
-            match connector.fund_reconstructed_position(&pos.symbol, remaining, pos.entry_price).await {
+            match connector.fund_reconstructed_position(&pos.symbol, remaining, pos.entry_price, 0.0).await {
                 Ok(funded) if funded > 0.0 => {
                     info!(
                         "Reconstructed signal position {} into reseeded paper book: +{:.8} base, -${:.2} cash (entry {:.4}, remaining of {:.8})",
@@ -866,6 +873,36 @@ impl Engine {
                 Err(e) => {
                     warn!("Signal position {} reconstruction failed: {}", pos.symbol, e);
                 }
+            }
+        }
+    }
+
+    /// Boot reconciliation for strategy-held spot longs (e.g. trend) in a
+    /// reseeded paper book. Same rule as signal positions: credit base AND
+    /// debit `qty × entry` cash, so equity at entry marks is unchanged. Runs
+    /// after signal reconciliation; base already in the book for a coin is
+    /// treated as covering the position (never mints extra coins).
+    pub async fn reconcile_strategy_longs(connector: &dyn Connector, longs: &[(String, f64, f64)]) {
+        // Base funded by THIS pass, per coin. Base already in the book before
+        // the pass (seeded or reconstructed for a signal position) is treated
+        // as covering the position — conservative: never mint extra coins.
+        let mut funded_so_far: HashMap<String, f64> = HashMap::new();
+        for (pair, qty, entry) in longs {
+            if *qty <= 1e-12 || *entry <= 0.0 {
+                continue;
+            }
+            let base = pre_trade::base_asset(pair);
+            let before = *funded_so_far.entry(base.clone()).or_insert(0.0);
+            match connector.fund_reconstructed_position(pair, *qty, *entry, before).await {
+                Ok(f) if f > 0.0 => {
+                    *funded_so_far.get_mut(&base).unwrap() += f;
+                    info!(
+                        "Reconstructed strategy long {} into reseeded paper book: +{:.8} base, -${:.2} cash (entry {:.6})",
+                        pair, f, f * entry, entry
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => warn!("Strategy long {} reconstruction failed: {}", pair, e),
             }
         }
     }

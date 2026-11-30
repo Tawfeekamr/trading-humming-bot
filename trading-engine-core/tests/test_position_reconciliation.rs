@@ -138,3 +138,49 @@ async fn funded_position_exit_cannot_credit_more_than_reconstructed_base() {
     assert!((usdt - 100_005.874).abs() < 1e-6,
         "proceeds credited for the clamped 6.0 only, got {}", usdt);
 }
+
+// 30 Nov 2026: trend saves its open long to disk but the paper book is
+// reseeded on restart, so the first exit after a deploy was rejected as a
+// naked sell (64,899 DOGE). Boot now re-funds strategy-held longs too.
+#[tokio::test]
+async fn strategy_long_is_refunded_at_entry_cost() {
+    let c = seeded_connector();
+    let longs = vec![("DOGE-USDT".to_string(), 64_899.0, 0.057295)];
+    Engine::reconcile_strategy_longs(&c, &longs).await;
+    let b = balances_of(&c).await;
+    assert!((b["DOGE"] - 64_899.0).abs() < 1e-6);
+    assert!((b["USDT"] - (100_000.0 - 64_899.0 * 0.057295)).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn two_strategy_longs_on_same_coin_are_both_funded() {
+    let c = seeded_connector();
+    let longs = vec![
+        ("BNB-USDT".to_string(), 2.0, 600.0),
+        ("BNB-USDT".to_string(), 1.0, 610.0),
+    ];
+    Engine::reconcile_strategy_longs(&c, &longs).await;
+    let b = balances_of(&c).await;
+    assert!((b["BNB"] - 3.0).abs() < 1e-9);
+    assert!((b["USDT"] - (100_000.0 - 1_200.0 - 610.0)).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn strategy_long_not_minted_when_coins_already_held_or_cash_short() {
+    // Coins already in the book cover the position: nothing added.
+    let mut bal = HashMap::new();
+    bal.insert("USDT".to_string(), 100_000.0);
+    bal.insert("XRP".to_string(), 500.0);
+    let c = PaperTradeConnector::new(bal);
+    Engine::reconcile_strategy_longs(&c, &[("XRP-USDT".to_string(), 400.0, 1.0)]).await;
+    let b = balances_of(&c).await;
+    assert!((b["XRP"] - 500.0).abs() < 1e-9);
+    assert!((b["USDT"] - 100_000.0).abs() < 1e-9);
+
+    // Cost above cash: skipped rather than creating USDT from nothing.
+    let c = seeded_connector();
+    Engine::reconcile_strategy_longs(&c, &[("BNB-USDT".to_string(), 1_000.0, 600.0)]).await;
+    let b = balances_of(&c).await;
+    assert!(b.get("BNB").copied().unwrap_or(0.0) < 1e-12);
+    assert!((b["USDT"] - 100_000.0).abs() < 1e-9);
+}

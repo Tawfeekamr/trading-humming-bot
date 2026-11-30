@@ -703,6 +703,12 @@ impl Strategy for TrendStrategy {
         }
     }
 
+    fn persisted_long(&self) -> Option<(f64, f64)> {
+        self.position.as_ref()
+            .filter(|p| p.side == OrderSide::Buy && p.remaining_qty > 1e-12)
+            .map(|p| (p.remaining_qty, p.entry_price))
+    }
+
     fn tracked_base_qty(&self) -> f64 {
         // Spot longs only; a paper spot short holds no coins.
         self.position.as_ref()

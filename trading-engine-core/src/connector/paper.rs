@@ -587,14 +587,14 @@ impl crate::connector::Connector for PaperTradeConnector {
     /// Returns 0.0 without touching the book when the base is already held
     /// (idempotent) or when cash cannot cover the cost (funding would mint
     /// value; the naked-sell clamp still bounds that position's exits).
-    async fn fund_reconstructed_position(&self, symbol: &str, qty: f64, entry_price: f64) -> anyhow::Result<f64> {
+    async fn fund_reconstructed_position(&self, symbol: &str, qty: f64, entry_price: f64, already_reconstructed: f64) -> anyhow::Result<f64> {
         let mut engine = self.engine.lock().unwrap();
         let (base, quote) = {
             let (b, q) = split_pair(symbol);
             (b.to_string(), q.to_string())
         };
         let held = *engine.balances().get(&base).unwrap_or(&0.0);
-        if held >= qty - 1e-12 {
+        if held - already_reconstructed.max(0.0) >= qty - 1e-12 {
             return Ok(0.0); // already funded — nothing to reconstruct
         }
         let cost = qty * entry_price;
