@@ -24,7 +24,7 @@ REGION="${3:?aws region required}"
 
 APP_DIR=/home/ec2-user/trading-humming-bot
 COMPOSE_FILE=docker-compose.rust.yml
-SERVICES="rust-bot signal-listener regime-pusher"
+SERVICES="rust-bot signal-listener regime-pusher scout-bot"
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-120}"   # seconds, after `up -d` returns
 UP_TIMEOUT="${UP_TIMEOUT:-300}"           # seconds, cap on `up -d` itself
 PARAM_PREFIX="/trading-bot"

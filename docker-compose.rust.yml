@@ -114,3 +114,33 @@ services:
       options:
         max-size: "20m"
         max-file: "3"
+
+  # Scout paper forward test (docs/scout/PREREGISTRATION_FORWARD.md). PAPER ONLY:
+  # no exchange keys, no orders — it replays closed Binance USDT-M bars hourly
+  # through the scout backtest code and keeps its own $10k book in data/scout/.
+  # Independent of rust-bot and signal-listener (never touches their positions).
+  scout-bot:
+    image: ghcr.io/tawfeekamr/trading-signal-listener:${IMAGE_TAG:-latest}
+    container_name: trading-scout-bot
+    restart: unless-stopped
+    # `entrypoint:`, not `command:` — the image ENTRYPOINT is the signal listener.
+    entrypoint: ["python", "-m", "src.scout.runner"]
+    mem_limit: 768m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; c=open('/proc/1/cmdline','rb').read(); s=open('/proc/1/stat').read().rsplit(')',1)[1].split()[0]; sys.exit(0 if b'src.scout.runner' in c and s not in 'ZTXx' else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    environment:
+      - SCOUT_START=2026-12-01
+      - SCOUT_DATA_DIR=/app/data/scout
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+    volumes:
+      - ./data:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
