@@ -50,6 +50,9 @@ _REALISED_ROWS = (
     "                  AND f.id > signal_trades.id))"
 )
 _FINAL_ROW = f"action LIKE 'CLOSE_%' AND action NOT IN {_PARTIAL}"
+# Public name for readers outside this module (Telegram P&L commands).
+REALISED_ROWS_SQL = _REALISED_ROWS
+FINAL_ROW_SQL = _FINAL_ROW
 
 class SignalJournal:
     def __init__(self, db_path: Optional[Path] = None, state_suffix: str = ""):
@@ -279,7 +282,7 @@ class SignalJournal:
                 msg_rows = conn.execute(
                     "SELECT channel_name, COUNT(*), "
                     "SUM(CASE WHEN parsed_action = 'NOT_A_SIGNAL' THEN 1 ELSE 0 END), "
-                    "SUM(CASE WHEN parsed_action = 'OPEN_LONG' THEN 1 ELSE 0 END), "
+                    "SUM(CASE WHEN parsed_action IN ('OPEN_LONG', 'OPEN_SHORT') THEN 1 ELSE 0 END), "
                     "SUM(CASE WHEN parsed_action = 'CLOSE' THEN 1 ELSE 0 END), "
                     "SUM(CASE WHEN parsed_action = 'UPDATE_SL' THEN 1 ELSE 0 END) "
                     "FROM raw_messages GROUP BY channel_name ORDER BY COUNT(*) DESC"
@@ -288,9 +291,12 @@ class SignalJournal:
                 # Trade counts by channel (approved/executed)
                 trade_rows = conn.execute(
                     "SELECT channel_name, COUNT(*), "
-                    "SUM(CASE WHEN action = 'rejected' OR action LIKE 'blocked%' THEN 1 ELSE 0 END), "
+                    "SUM(CASE WHEN action = 'rejected' OR action LIKE 'blocked%' "
+                    "         OR action LIKE 'skipped%' THEN 1 ELSE 0 END), "
                     "SUM(CASE WHEN action IN ('OPEN_LONG', 'OPEN_SHORT', 'audit_entry', 'live_entry') THEN 1 ELSE 0 END), "
-                    "SUM(realized_pnl) "
+                    # Final close rows only: a final row already holds the whole
+                    # trade's P&L, so adding the TP1/TP2 slice rows double-counted.
+                    f"SUM(CASE WHEN {_REALISED_ROWS} THEN realized_pnl ELSE 0 END) "
                     "FROM signal_trades GROUP BY channel_name"
                 ).fetchall()
                 trade_map = {r[0]: r for r in trade_rows}

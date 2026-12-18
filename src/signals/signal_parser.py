@@ -109,13 +109,20 @@ _PAIR_RE = re.compile(r"\$?\b([A-Z][A-Z0-9]{1,9})\b\s*[/\-]?\s*(?:USDT|USD|USDC)
 _BARE_TICKER_RE = re.compile(r"\$([A-Z][A-Z0-9]{1,9})\b")
 
 
-def _extract_candidate_pair(text: str) -> Optional[str]:
-    m = _PAIR_RE.search(text)
-    if m:
-        return f"{m.group(1)}-USDT"
-    m = _BARE_TICKER_RE.search(text)
-    if m:
-        return f"{m.group(1)}-USDT"
+def _extract_candidate_pair(text: str, known_pairs: Optional[set] = None) -> Optional[str]:
+    """First ticker in the message, as "BASE-USDT".
+
+    known_pairs: the exchange's real pairs. When given (non-empty), only a
+    ticker that is a real pair is returned, so commentary like "$ALTS are
+    breaking out" or "$ALTCOINS dominance" no longer triggers a price lookup
+    for a coin that does not exist (Dec 2026: HTTP 400 on every such post).
+    Explicit "X/USDT" pairs are tried before bare "$X" tickers.
+    """
+    for rx in (_PAIR_RE, _BARE_TICKER_RE):
+        for m in rx.finditer(text):
+            pair = f"{m.group(1)}-USDT"
+            if not known_pairs or pair in known_pairs:
+                return pair
     return None
 
 

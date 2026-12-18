@@ -362,3 +362,31 @@ class TestMessageIdDedup:
         # Keyed on (channel_id, message_id); this message has no channel_id -> 0.
         assert (0, 7777) in eng._seen_signal_ids
         assert os.path.exists(eng._seen_signal_ids_path), "seen set must persist"
+
+
+class TestPairRefreshHeadless:
+    """dispatch_cycle drives engines via manage(), never tick(); the hourly
+    pair-list refresh must still run there (Dec 2026: list was startup-only)."""
+
+    def test_manage_refreshes_when_due(self, engine):
+        eng, _ = engine
+        calls = []
+        eng._refresh_available_pairs = lambda: calls.append(1)
+        eng._manage_positions = lambda conn: None
+        eng._available_pairs = {"BTC-USDT"}
+        eng._last_pair_refresh = se_mod.time.time()
+        eng.manage(None)
+        assert calls == []                      # fresh list: no refetch
+        eng._last_pair_refresh -= 3601
+        eng.manage(None)
+        assert calls == [1]                     # an hour old: refetched
+
+    def test_empty_list_retried_after_five_minutes(self, engine):
+        eng, _ = engine
+        calls = []
+        eng._refresh_available_pairs = lambda: calls.append(1)
+        eng._manage_positions = lambda conn: None
+        eng._available_pairs = set()
+        eng._last_pair_refresh = se_mod.time.time() - 301
+        eng.manage(None)
+        assert calls == [1]

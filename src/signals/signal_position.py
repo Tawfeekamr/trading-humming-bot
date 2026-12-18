@@ -3,6 +3,7 @@ signal_position.py — Position manager for signal copy trading with TP scaling.
 """
 
 import fcntl
+import dataclasses
 import json
 import logging
 import os
@@ -40,6 +41,9 @@ class SignalPosition:
     tp2_close_pct: float = 0.50
     order_id: str = ""
     side: str = "long"
+    # The stop at entry. stop_loss moves (entry after TP1, TP1 after TP2), so
+    # risk/R-multiple must use this one. 0.0 = unknown (older files).
+    initial_stop_loss: float = 0.0
 
     @property
     def remaining_amount(self) -> float:
@@ -119,6 +123,7 @@ class SignalPositionManager:
                 tp1_close_pct=self._tp1_close_pct,
                 tp2_close_pct=self._tp2_close_pct,
                 side=side,
+                initial_stop_loss=stop_loss,
             )
             self._positions[symbol] = pos
             self._save_state()
@@ -268,10 +273,22 @@ class SignalPositionManager:
             return
         try:
             data = json.loads(path.read_text())
-            for symbol, pos_data in data.items():
-                pos_data.pop("symbol", None)
-                pos = SignalPosition(symbol=symbol, **pos_data)
-                if not pos.is_closed:
-                    self._positions[symbol] = pos
         except Exception as e:
             logger.error(f"Failed to load signal positions: {e}")
+            return
+        # Per entry: one bad or unknown-field entry (the Rust mirror writes the
+        # same file with its own schema) used to abort the loop and silently
+        # drop every position after it (Dec 2026 audit).
+        known = {f.name for f in dataclasses.fields(SignalPosition)}
+        for symbol, pos_data in data.items():
+            try:
+                fields = {k: v for k, v in pos_data.items() if k in known and k != "symbol"}
+                extra = set(pos_data) - known - {"symbol"}
+                if extra:
+                    logger.debug(f"signal position {symbol}: ignoring unknown fields {sorted(extra)}")
+                pos = SignalPosition(symbol=symbol, **fields)
+            except Exception as e:
+                logger.error(f"Signal position {symbol} unreadable, skipped: {e}")
+                continue
+            if not pos.is_closed:
+                self._positions[symbol] = pos

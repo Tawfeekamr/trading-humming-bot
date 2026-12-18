@@ -110,3 +110,23 @@ class TestValidatorTunedSl:
                            take_profits=[0.60], quality_score=8, entry_tuned=False)
         SignalValidator(self._cfg()).validate(sig)
         assert sig.stop_loss > 0.40, "non-tuned wide SL must be tightened"
+
+
+class TestCandidatePairKnownList:
+    """Dec 2026: commentary like "$ALTS are breaking out" made the engine look
+    up prices for coins that don't exist (HTTP 400 each time)."""
+
+    KNOWN = {"BTC-USDT", "XLM-USDT", "HYPE-USDT"}
+
+    def test_fake_ticker_skipped(self):
+        assert _extract_candidate_pair("$ALTS are breaking out", self.KNOWN) is None
+        assert _extract_candidate_pair("$ALTCOINS Dominance played out", self.KNOWN) is None
+
+    def test_first_real_ticker_wins(self):
+        assert _extract_candidate_pair("$ALTS are breaking out against $BTC", self.KNOWN) == "BTC-USDT"
+
+    def test_explicit_pair_preferred(self):
+        assert _extract_candidate_pair("$ALTS update — COIN: $XLM/USDT ENTRY 0.12", self.KNOWN) == "XLM-USDT"
+
+    def test_no_list_loaded_keeps_old_behaviour(self):
+        assert _extract_candidate_pair("$ALTS are breaking out", set()) == "ALTS-USDT"
