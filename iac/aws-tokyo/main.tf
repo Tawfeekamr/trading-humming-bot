@@ -133,6 +133,17 @@ resource "aws_instance" "bot_server" {
     encrypted = true
   }
 
+  # Never replace the live server by accident: the AMI lookup above resolves to
+  # a newer image over time, and the live root volume is unencrypted — either
+  # one alone "forces replacement", which would destroy the instance and its
+  # disk (data/: trades.db, journals, positions; no backups). Changing either
+  # is a deliberate migration (snapshot first), not an apply side effect.
+  # user_data only runs at first boot, but AWS can only change it on a STOPPED
+  # instance, so editing it here would stop/start the live bot on apply.
+  lifecycle {
+    ignore_changes = [ami, root_block_device, user_data]
+  }
+
   # Bootstrap: Docker + Session Manager agent (pre-installed on AL2023)
   user_data = <<-EOF
               #!/bin/bash
