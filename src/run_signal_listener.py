@@ -13,7 +13,7 @@ import time
 import yaml
 from dotenv import load_dotenv
 
-from src.signals.signal_engine import SignalEngine
+from src.signals.signal_engine import SignalEngine, combine_alerts
 
 load_dotenv()
 
@@ -230,6 +230,23 @@ def _poll_commands(handler):
         time.sleep(1)
 
 
+def _flush_alert_batches(engines):
+    """End every engine's alert batch and send the merged alert once."""
+    sections, send = [], None
+    for label, eng in engines:
+        if not hasattr(eng, "end_alert_batch"):
+            continue
+        alerts, detail = eng.end_alert_batch()
+        sections.append((label if len(engines) > 1 else "", alerts, detail))
+        send = send or getattr(eng, "_telegram_send", None)
+    text = combine_alerts(sections)
+    if text and send:
+        try:
+            send(text)  # parts were HTML-escaped by each engine's _notify
+        except Exception as e:
+            logger.error("Combined signal alert failed: %s", e)
+
+
 def dispatch_cycle(spot_engine, futures_engine, connector):
     """Run ONE dispatch cycle of the shared signal loop.
 
@@ -249,15 +266,27 @@ def dispatch_cycle(spot_engine, futures_engine, connector):
         msg = spot_engine._listener.get_message()
 
     if msg is not None:
-        try:
-            spot_engine.process_one(msg, connector)
-        except Exception as e:
-            logger.error("Spot process_one error (manage still runs): %s", e)
+        # Both engines judge the same message; hold their alerts and send ONE
+        # combined Telegram message instead of two (Dec 2026: every signal
+        # looked like a double rejection, and the two could disagree unseen).
+        engines = [("Spot", spot_engine)]
         if futures_engine is not None:
+            engines.append(("Futures", futures_engine))
+        for _, eng in engines:
+            if hasattr(eng, "begin_alert_batch"):
+                eng.begin_alert_batch()
+        try:
             try:
-                futures_engine.process_one(msg, connector)
+                spot_engine.process_one(msg, connector)
             except Exception as e:
-                logger.error("Futures process_one error (spot continues): %s", e)
+                logger.error("Spot process_one error (manage still runs): %s", e)
+            if futures_engine is not None:
+                try:
+                    futures_engine.process_one(msg, connector)
+                except Exception as e:
+                    logger.error("Futures process_one error (spot continues): %s", e)
+        finally:
+            _flush_alert_batches(engines)
 
     # Always manage positions — even when a message was just processed.
     spot_engine.manage(connector)

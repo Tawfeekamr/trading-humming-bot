@@ -52,6 +52,9 @@ class ParsedSignal:
     # SL/TPs kept; stale=True → the move already happened, skip.
     entry_tuned: bool = False
     stale: bool = False
+    # Why the engine judged the signal stale (set in code, see
+    # signal_engine.derive_staleness). The LLM's own stale flag is only a claim.
+    stale_reason: str = ""
     # The entry zone exactly as written in the channel message (before any
     # tuning). The engine uses it to RE-DERIVE entry_tuned in code instead of
     # trusting the LLM's flag (prompt-injection hardening, Nov 2026 audit).

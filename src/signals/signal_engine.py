@@ -98,6 +98,38 @@ def zone_distance_pct(price: float, low: Optional[float], high: Optional[float])
     return 0.0
 
 
+def derive_staleness(signal, live_price: Optional[float], live_pair: Optional[str]) -> Optional[str]:
+    """Decide `stale` in code instead of trusting the LLM's flag.
+
+    A signal is stale only when the live price (for the SAME pair) has already
+    reached TP1: long at/above TP1, short at/below TP1. Buying then would book
+    TP1 at once at a loss. The LLM's arithmetic was wrong in ~5 of 7 Dec 2026
+    stale calls (e.g. "0.12305 is past TP1 0.124"), so its flag is a claim the
+    code re-checks. When the price is outside the zone but short of TP1, the
+    normal zone / chase gate and the validator decide instead.
+
+    Sets signal.stale and signal.stale_reason. Returns a note when an LLM stale
+    claim was overruled, else None.
+    """
+    claimed = bool(getattr(signal, "stale", False))
+    signal.stale = False
+    signal.stale_reason = ""
+    is_short = signal.action == SignalAction.OPEN_SHORT
+    tps = order_take_profits("short" if is_short else "long", signal.take_profits)
+    if not tps or not live_price or live_price <= 0 or live_pair != signal.pair:
+        return "stale claim overruled: no live price to check it" if claimed else None
+    tp1 = tps[0]
+    if (live_price <= tp1) if is_short else (live_price >= tp1):
+        signal.stale = True
+        signal.stale_reason = (f"live price {_fmt_price(live_price)} already "
+                               f"{'at/below' if is_short else 'at/above'} TP1 {_fmt_price(tp1)}")
+        return None
+    if claimed:
+        return (f"stale claim overruled: live {_fmt_price(live_price)} has not "
+                f"reached TP1 {_fmt_price(tp1)}")
+    return None
+
+
 def derive_entry_tuning(signal, live_price: Optional[float], live_pair: Optional[str],
                         max_pct: float = MAX_TUNED_ENTRY_PCT) -> Optional[str]:
     """Re-derive `entry_tuned` in code instead of trusting the LLM's flag.
@@ -119,6 +151,7 @@ def derive_entry_tuning(signal, live_price: Optional[float], live_pair: Optional
         # The LLM rewrote the entry but did not report the written zone, so
         # the tuning cannot be checked. Do not trade it.
         signal.stale = True
+        signal.stale_reason = "tuned entry unverifiable (no original entry zone)"
         return "tuned entry unverifiable (no original zone)"
     lo, hi = signal_zone(signal)
     if live_price and live_price > 0 and live_pair and live_pair == signal.pair:
@@ -183,6 +216,52 @@ def _signal_detail(signal, channel_name: str) -> str:
     )
 
 
+def _written_detail(signal, channel_name: str) -> str:
+    """The signal as the channel wrote it (zone before any tuning, SL before
+    auto-tighten), in the _signal_detail layout. Used once per combined
+    spot+futures alert, so both engines' decisions refer to the same numbers."""
+    lo = getattr(signal, "original_entry_low", None) or signal.entry_low
+    hi = getattr(signal, "original_entry_high", None) or signal.entry_high
+    return (
+        f"Entry: {_fmt_price(lo)}-{_fmt_price(hi)} | SL: {_fmt_price(signal.stop_loss)}\n"
+        f"TPs: {', '.join(_fmt_price(tp) for tp in signal.take_profits)}\n"
+        f"Score: {signal.quality_score}/10 ({signal.confidence.value}) | Channel: {channel_name}"
+    )
+
+
+# A _signal_detail block always starts with this line prefix; the batch strips
+# it from each engine's alert so the combined alert shows the signal once.
+_DETAIL_PREFIX = "\nEntry: "
+
+
+def _strip_detail(message: str) -> str:
+    """Remove a trailing _signal_detail block (Entry/TPs/Score lines)."""
+    i = message.rfind(_DETAIL_PREFIX)
+    if i >= 0 and "\nTPs: " in message[i:] and "Score: " in message[i:]:
+        return message[:i]
+    return message
+
+
+def combine_alerts(sections: list[tuple[str, list[str], Optional[str]]]) -> Optional[str]:
+    """Merge the alerts several engines raised for ONE channel message.
+
+    sections: (label, html-escaped alerts, html-escaped written detail or None).
+    Each alert keeps its own first lines (the decision and its reason) under a
+    [label] prefix; the signal detail block is shown once at the end. Returns
+    None when no engine raised an alert.
+    """
+    detail = next((d for _, alerts, d in sections if alerts and d), None)
+    lines = []
+    for label, alerts, _ in sections:
+        for a in alerts:
+            body = (_strip_detail(a) if detail else a).strip()
+            if body:
+                lines.append(f"[{label}] {body}" if label else body)
+    if not lines:
+        return None
+    return "\n".join(lines) + (f"\n{detail}" if detail else "")
+
+
 from src.data.feature_contract import MARKET_FEATURE_COLS as REGIME_FEATURE_COLS
 
 
@@ -207,6 +286,9 @@ class SignalEngine:
         self._config = config
         self._get_btc_regime = btc_regime_fn
         self._telegram_send = telegram_send_fn
+        # Alert batching (see begin_alert_batch): None = send immediately.
+        self._alert_batch: Optional[list] = None
+        self._batch_detail: Optional[str] = None
         self._buy_fn = buy_fn
         self._sell_fn = sell_fn
         self._get_price_fn = get_price_fn
@@ -482,11 +564,17 @@ class SignalEngine:
 
         # Never trust the LLM's entry_tuned flag: re-derive it in code from the
         # written zone and the live price (prompt-injection hardening).
+        # Same for stale: decided from the live price vs TP1, not the LLM's flag.
+        # Staleness first: derive_entry_tuning may still mark an unverifiable
+        # tuning stale afterwards.
         if signal.action in (SignalAction.OPEN_LONG, SignalAction.OPEN_SHORT):
-            note = derive_entry_tuning(signal, live_price, live_pair, self._max_tuned_entry_pct)
-            if note:
-                logger.info(f"[{channel_name}] {signal.pair}: {note}")
-                signal.parse_reasoning = f"{signal.parse_reasoning} [{note}]".strip()
+            # The signal as written, shown once in a combined spot+futures alert.
+            self._batch_detail = _written_detail(signal, channel_name)
+            for note in (derive_staleness(signal, live_price, live_pair),
+                         derive_entry_tuning(signal, live_price, live_pair, self._max_tuned_entry_pct)):
+                if note:
+                    logger.info(f"[{channel_name}] {signal.pair}: {note}")
+                    signal.parse_reasoning = f"{signal.parse_reasoning} [{note}]".strip()
 
         if signal.action == SignalAction.NOT_A_SIGNAL:
             logger.debug(f"[{channel_name}] Not a signal: {signal.parse_reasoning[:60]}")
@@ -497,12 +585,13 @@ class SignalEngine:
                         f"| SL={signal.stop_loss} | TPs={signal.take_profits} "
                         f"| score={signal.quality_score}/10")
 
-        # DeepSeek judged the signal stale (price already past the entry / move done).
+        # Stale as decided in code above (live price already at TP1).
         if signal.stale:
-            logger.info(f"[{channel_name}] Signal stale (price past entry): {signal.pair}")
+            why = signal.stale_reason or "price already at TP1"
+            logger.info(f"[{channel_name}] Signal stale ({why}): {signal.pair}")
             self._notify_dedupe(
                 f"stale:{signal.pair}",
-                f"🟡 Signal skipped (stale — price past entry): {signal.pair}\n"
+                f"🟡 Signal skipped (stale — {why}): {signal.pair}\n"
                 + _signal_detail(signal, channel_name),
             )
             self._log_audit_trade(signal, channel_name, "skipped_stale", 0, "stale_price_past_entry")
@@ -1531,11 +1620,33 @@ class SignalEngine:
         """
         if not html_safe:
             message = html.escape(message, quote=False)
+        if self._alert_batch is not None:
+            self._alert_batch.append(message)
+            return
         if self._telegram_send:
             try:
                 self._telegram_send(message)
             except Exception as e:
                 logger.error(f"Signal notify failed: {e}")
+
+    def begin_alert_batch(self):
+        """Hold alerts instead of sending them, until end_alert_batch().
+
+        The shared listener feeds each channel message to the spot AND the
+        futures engine; without batching each sent its own alert, so one signal
+        looked like two rejections. dispatch_cycle merges both into one.
+        """
+        self._alert_batch = []
+        self._batch_detail = None
+
+    def end_alert_batch(self) -> tuple[list[str], Optional[str]]:
+        """Stop holding alerts. Returns (held alerts, html-escaped written
+        signal detail or None). Alerts are already HTML-escaped."""
+        alerts = self._alert_batch or []
+        detail = self._batch_detail
+        self._alert_batch = None
+        self._batch_detail = None
+        return alerts, (html.escape(detail, quote=False) if detail else None)
 
     def _notify_dedupe(self, key: str, message: str):
         """Send a notification, suppressing repeats of `key` within the cooldown.
