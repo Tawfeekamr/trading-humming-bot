@@ -46,13 +46,21 @@ jobs:
           PAIRS: ${{ inputs.pairs || 'ETHUSDT,BNBUSDT,DOGEUSDT,XRPUSDT' }}
           MONTHS: ${{ inputs.months || '12' }}
         run: |
-          ENGINES="trend grid swing"
+          # Swing is not swept: its strategy code was removed from the crate, so
+          # every swing sweep failed (hidden by the old `|| echo`) — Dec 2026 audit.
+          ENGINES="trend grid"
+          FAILED=""
           for PAIR in $(echo "$PAIRS" | tr ',' ' '); do
             for ENG in $ENGINES; do
               echo "=== sweep $PAIR $ENG ==="
-              cargo run --release --manifest-path trading-engine-core/Cargo.toml --bin backtest_replay --quiet -- "$PAIR" "$MONTHS" "$ENG" --sweep || echo "  (sweep failed, continuing)"
+              if ! cargo run --release --manifest-path trading-engine-core/Cargo.toml --bin backtest_replay --quiet -- "$PAIR" "$MONTHS" "$ENG" --sweep; then
+                echo "::warning::sweep failed: $PAIR $ENG"
+                FAILED="$FAILED $PAIR/$ENG"
+              fi
             done
           done
+          # Keep going past one failure, but don't report a green run that swept nothing.
+          if [ -n "$FAILED" ]; then echo "::warning::failed sweeps:$FAILED"; fi
       - name: Apply gated changes
         id: apply
         # apply_sweep.py is safe-by-default: bare = dry-run. --apply opts IN to

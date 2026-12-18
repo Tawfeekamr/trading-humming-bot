@@ -123,6 +123,22 @@ if ! compose pull 2>&1; then
   exit 1
 fi
 
+# Keep the outgoing containers' logs: --force-recreate deletes them, so every
+# deploy used to wipe the log history (the Dec 2026 audit could not scan past
+# the last deploy). gzip'd per container, newest 10 kept. Never fatal.
+archive_logs() {
+  local dir=logs/containers ts name f
+  ts=$(date -u +%Y%m%dT%H%M%SZ)
+  mkdir -p "$dir"
+  for name in trading-bot-rust trading-signal-listener trading-regime-pusher; do
+    docker inspect "$name" >/dev/null 2>&1 || continue
+    docker logs --timestamps "$name" 2>&1 | gzip > "$dir/$name-$ts.log.gz" || true
+    ls -1t "$dir/$name"-*.log.gz 2>/dev/null | tail -n +11 | while read -r f; do rm -f "$f"; done
+  done
+  log "archived container logs to $dir/*-$ts.log.gz"
+}
+archive_logs || true
+
 timeout "$UP_TIMEOUT" docker compose -f "$COMPOSE_FILE" up -d --force-recreate --remove-orphans 2>&1
 UP_RC=$?
 
@@ -175,6 +191,7 @@ git checkout --quiet --force --detach "$PREV_SHA" || log "WARNING: git checkout 
 # Old compose files hard-code :latest and ignore IMAGE_TAG; that still resolves
 # to the previously pulled image, because this deploy only pulled :<sha>.
 export IMAGE_TAG=rollback
+archive_logs || true   # the failed version's logs explain the rollback
 timeout "$UP_TIMEOUT" docker compose -f "$COMPOSE_FILE" up -d --force-recreate --remove-orphans --pull never 2>&1
 if wait_healthy; then
   log "ROLLBACK OK: running previous images again"

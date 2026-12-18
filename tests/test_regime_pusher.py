@@ -165,3 +165,21 @@ def test_drift_alert_waits_for_enough_observations():
 
 def test_first_drift_check_waits_one_interval_after_start():
     assert not regime_pusher.drift_check_due(now=1_000.0, last=1_000.0, every_sec=3600)
+
+
+# --- Shipped models must all load (Dec 2026 audit) ---------------------------
+# load_models() only logs and skips a rejected model (bad pickle, checksum or
+# feature-contract mismatch); the container stays healthy and the pair quietly
+# loses ML gating. CI is the place to catch that, so this test never skips when
+# the model files are in the checkout.
+SHIPPED_PAIRS = ["ETH-USDT", "BNB-USDT", "DOGE-USDT", "XRP-USDT"]
+
+
+def test_every_shipped_regime_model_loads():
+    shipped = [p for p in SHIPPED_PAIRS
+               if os.path.exists(regime_pusher.model_path_for(p, "models"))]
+    if not shipped:
+        pytest.skip("no regime models in this checkout")
+    loaded = regime_pusher.load_models(shipped, "models")
+    assert sorted(loaded) == sorted(shipped), (
+        f"rejected at load: {sorted(set(shipped) - set(loaded))}")

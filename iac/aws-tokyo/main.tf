@@ -112,12 +112,15 @@ resource "aws_instance" "bot_server" {
   }
 
   # IMDSv2 only (session tokens required) — blocks SSRF-style credential theft
-  # via the v1 metadata endpoint. Hop limit 2 so containers can still use the
-  # instance role if ever needed.
+  # via the v1 metadata endpoint.
   metadata_options {
     http_endpoint               = "enabled"
     http_tokens                 = "required"
-    http_put_response_hop_limit = 2
+    # 1 = only the host can reach the instance role (IMDS). At 2, any container
+    # (they run as root and parse untrusted Telegram text) could read every SSM
+    # parameter via the role. No container uses AWS credentials; the host's
+    # deploy script does, and hop 1 serves the host (Dec 2026 audit).
+    http_put_response_hop_limit = 1
   }
 
   root_block_device {

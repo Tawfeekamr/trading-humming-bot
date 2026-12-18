@@ -1,6 +1,13 @@
 # Environment
 .env
 .env.docker
+# Any other env file (secrets) — examples stay tracked. Already-tracked files
+# (.env.rust holds names only) are unaffected.
+.env.*
+!.env*.example
+# Telethon session files grant full access to the Telegram account.
+*.session
+*.session-journal
 .claude/
 keys/
 
@@ -32,7 +39,8 @@ backtest/data_cache/
 backtest/results/
 models/*.pkl
 # Exception: the reproducible regime classifiers the live regime-pusher ships.
-# Small (~0.5 MB each), versioned so EC2's deploy-time `git pull` delivers them
+# ~28 MB each (NOT small: every promotion adds that to the public repo history),
+# versioned so EC2's deploy-time `git pull` delivers them
 # alongside the code (no SCP/S3 transfer needed; SSM-only host, no SSH key).
 !models/regime_*_clean.pkl
 models/rl/*.log
