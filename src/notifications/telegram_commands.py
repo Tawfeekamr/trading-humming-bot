@@ -12,6 +12,10 @@ from datetime import datetime, timedelta, timezone
 
 from src.monitoring.system_monitor import get_stats
 
+# getUpdates long-poll wait (seconds). Telegram holds the request open until a
+# message arrives or this elapses.
+POLL_TIMEOUT_S = 25
+
 logger = logging.getLogger(__name__)
 
 # Direct file logging — bypasses Python logging entirely (Hummingbot overrides it)
@@ -123,6 +127,8 @@ class TelegramCommandHandler:
         self._chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
         self._started_at = time.time()
         self._last_update_id = 0
+        self._poll_conn = None
+        self._poll_failures = 0
         self._initialized = False
         self._init_retries = 0
 
@@ -194,6 +200,53 @@ class TelegramCommandHandler:
             logger.warning(f"Telegram GET failed: {e}")
             return {}
 
+    def _poll_updates(self) -> dict:
+        """Long-poll getUpdates over ONE kept-alive connection.
+
+        The old loop sent getUpdates with timeout=0 every second, each on a new
+        TLS connection: ~86k handshakes a day. ~200/day were reset by the peer
+        ("Connection reset by peer") and the TIME_WAIT churn sometimes ran out
+        of local ports ("Cannot assign requested address"). Long polling waits
+        up to POLL_TIMEOUT_S server-side and returns at once when a command
+        arrives, so commands stay instant with ~1 request per 25 s.
+
+        A kept-alive connection can still be dropped between polls; that is
+        retried once on a fresh connection before anything is logged, and
+        repeated failures back off instead of hammering the API.
+        """
+        params = urllib.parse.urlencode({
+            "offset": str(self._last_update_id + 1),
+            "timeout": str(POLL_TIMEOUT_S),
+            "allowed_updates": '["message"]',
+        })
+        last_err = None
+        for _ in range(2):
+            try:
+                if self._poll_conn is None:
+                    self._poll_conn = http.client.HTTPSConnection(
+                        "api.telegram.org", timeout=POLL_TIMEOUT_S + 15)
+                self._poll_conn.request("GET", f"/bot{self._token}/getUpdates?{params}")
+                data = json.loads(self._poll_conn.getresponse().read())
+                if self._poll_failures:
+                    logger.info(f"Telegram polling recovered after {self._poll_failures} failed attempt(s)")
+                self._poll_failures = 0
+                return data
+            except Exception as e:  # dropped keep-alive, reset, timeout, bad JSON
+                last_err = e
+                self._close_poll_conn()
+        self._poll_failures += 1
+        logger.warning(f"Telegram poll failed ({self._poll_failures} in a row): {last_err}")
+        time.sleep(min(60, 2 ** min(self._poll_failures, 6)))
+        return {}
+
+    def _close_poll_conn(self):
+        if self._poll_conn is not None:
+            try:
+                self._poll_conn.close()
+            except Exception:
+                pass
+        self._poll_conn = None
+
     def _tg_post(self, path, data, timeout=10):
         """HTTP POST to Telegram API via http.client."""
         try:
@@ -237,15 +290,12 @@ class TelegramCommandHandler:
                 self._init_retries = 3  # Retry after a few more ticks
             return
 
-        # Non-blocking getUpdates (timeout=0 returns immediately)
+        # Long-poll getUpdates (blocks up to POLL_TIMEOUT_S; runs on the
+        # dedicated command thread, never on a trading loop).
         try:
-            data = self._tg_get("getUpdates", params={
-                "offset": str(self._last_update_id + 1),
-                "timeout": "0",
-                "allowed_updates": '["message"]',
-            }, timeout=10)
+            data = self._poll_updates()
 
-            if not data.get("ok"):
+            if data and not data.get("ok"):
                 _log(f"[WARN] getUpdates returned: {data}")
 
             for update in data.get("result", []):

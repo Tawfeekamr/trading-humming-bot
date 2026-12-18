@@ -205,8 +205,21 @@ def _telegram_send(message: str):
     # output) before it gets here. If Telegram still rejects the HTML (400:
     # "can't parse entities"), resend the same text as plain text rather than
     # losing the alert.
+    def _post_retry(payload):
+        # One retry on a dropped/reset connection (not on an HTTP error reply):
+        # the EC2 -> Telegram path resets a small share of new connections,
+        # and a failed send used to lose the alert.
+        try:
+            _post(payload)
+        except urllib.error.HTTPError:
+            raise
+        except Exception as e:
+            logger.warning("Telegram send failed (%s); retrying once", e)
+            time.sleep(2)
+            _post(payload)
+
     try:
-        _post({"chat_id": chat_id, "text": message, "parse_mode": "HTML"})
+        _post_retry({"chat_id": chat_id, "text": message, "parse_mode": "HTML"})
     except urllib.error.HTTPError as e:
         if e.code != 400:
             logger.error("Telegram send failed: %s", e)

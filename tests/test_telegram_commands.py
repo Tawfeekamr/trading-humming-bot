@@ -720,3 +720,75 @@ class TestSafetyCommands:
         u = _mock_update()
         h._cmd_help(u, None)
         assert "/book_check" in _replied(u) and "/vetoes" in _replied(u)
+
+
+# ── Long polling (Dec 2026: ~200 'Connection reset by peer' a day) ─────────
+
+class _FakeResp:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def read(self):
+        return json.dumps(self._payload).encode()
+
+
+class _FakeConn:
+    """Stands in for http.client.HTTPSConnection; scripted per instance."""
+    created = []
+    script = []  # shared queue of outcomes: dict payload or Exception
+
+    def __init__(self, host, timeout=None):
+        self.timeout = timeout
+        self.requests = []
+        self.closed = False
+        _FakeConn.created.append(self)
+
+    def request(self, method, url):
+        self.requests.append(url)
+
+    def getresponse(self):
+        outcome = _FakeConn.script.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return _FakeResp(outcome)
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture
+def fake_conn(monkeypatch):
+    _FakeConn.created, _FakeConn.script = [], []
+    monkeypatch.setattr("src.notifications.telegram_commands.http.client.HTTPSConnection", _FakeConn)
+    monkeypatch.setattr("src.notifications.telegram_commands.time.sleep", lambda s: None)
+    return _FakeConn
+
+
+class TestLongPolling:
+    def test_long_polls_and_reuses_one_connection(self, tmp_path, fake_conn):
+        h = _handler(tmp_path)
+        fake_conn.script = [{"ok": True, "result": []}, {"ok": True, "result": []}]
+        h._poll_updates()
+        h._poll_updates()
+        assert len(fake_conn.created) == 1, "keep-alive: one connection for both polls"
+        conn = fake_conn.created[0]
+        assert all("timeout=25" in u for u in conn.requests), conn.requests
+        assert conn.timeout > 25, "socket timeout must outlast the server-side wait"
+
+    def test_reset_is_retried_on_fresh_connection_without_warning(self, tmp_path, fake_conn, caplog):
+        h = _handler(tmp_path)
+        fake_conn.script = [ConnectionResetError(104, "Connection reset by peer"),
+                            {"ok": True, "result": []}]
+        with caplog.at_level("WARNING"):
+            assert h._poll_updates() == {"ok": True, "result": []}
+        assert len(fake_conn.created) == 2 and fake_conn.created[0].closed
+        assert "poll failed" not in caplog.text
+        assert h._poll_failures == 0
+
+    def test_two_failures_warn_and_count(self, tmp_path, fake_conn, caplog):
+        h = _handler(tmp_path)
+        fake_conn.script = [OSError(99, "Cannot assign requested address")] * 2
+        with caplog.at_level("WARNING"):
+            assert h._poll_updates() == {}
+        assert h._poll_failures == 1 and "1 in a row" in caplog.text
+        assert h._poll_conn is None
