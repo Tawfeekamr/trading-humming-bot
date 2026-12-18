@@ -221,12 +221,16 @@ impl SignalJournal {
         Ok(n)
     }
 
-    /// Every CLOSE_* trade as (symbol, entry_price, exit_reason, tp3_hit) — used
-    /// by the startup self-heal to mark open-but-already-closed positions closed.
+    /// Every FINAL CLOSE_* trade as (symbol, entry_price, exit_reason, tp3_hit) —
+    /// used by the startup self-heal to mark open-but-already-closed positions
+    /// closed. Partial TP1/TP2 rows are excluded: the position is still open
+    /// after them, and counting them closed the remaining 67% of every spot
+    /// position that had hit TP1 on each restart (Dec 2026 audit).
     pub fn closed_entries(&self) -> Result<Vec<(String, f64, String, bool)>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT symbol, entry_price, exit_reason, tp3_hit FROM signal_trades WHERE action LIKE 'CLOSE_%'"
+            "SELECT symbol, entry_price, exit_reason, tp3_hit FROM signal_trades
+             WHERE action LIKE 'CLOSE_%' AND COALESCE(exit_reason, '') NOT IN ('tp1', 'tp2')"
         )?;
         let out = stmt.query_map([], |row| {
             let tp3: i32 = row.get(3)?;
@@ -349,6 +353,21 @@ mod tests {
     /// remaining quantity seconds later — dedup must drop only that ghost, not
     /// the tp2/tp3 legs (the 2026-10-01 boot ate tp2+final rows because the old
     /// GROUP BY (symbol, entry_price) kept just the single earliest row).
+    /// A position that only hit TP1/TP2 is still open: the boot self-heal must
+    /// not see it as closed (Dec 2026 audit: every restart closed the remaining
+    /// 67% of such spot positions, which then never exited or reached trades.db).
+    #[test]
+    fn closed_entries_ignores_partial_take_profits() {
+        let (journal, dir) = journal_in_temp_dir();
+        journal.log_trade(&close_trade("HYPE-USDT", 80.0, "tp1"));
+        journal.log_trade(&close_trade("HYPE-USDT", 80.0, "tp2"));
+        journal.log_trade(&close_trade("SUI-USDT", 1.05, "stop_loss"));
+        let closed = journal.closed_entries().unwrap();
+        let symbols: Vec<&str> = closed.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(symbols, vec!["SUI-USDT"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn dedup_keeps_partials_and_drops_only_ghost_full_closes() {
         let (journal, dir) = journal_in_temp_dir();

@@ -111,3 +111,47 @@ fn test_reduce_only_flag_is_set_on_exit_order() {
     };
     assert!(req.reduce_only, "exit order is reduce-only");
 }
+
+// Dec 2026 audit D1/D4: a held coin with no order book (a re-funded position
+// before its first tick, or a coin the engine never streams) used to be valued
+// at 0 at boot (understating the start-of-day baseline by its cost) and made
+// feed_breaker skip EVERY tick (breaker, capital sync and reconciliation blind).
+// It is now valued at its last mid / cost basis.
+#[test]
+fn test_equity_values_unbooked_coin_at_fallback() {
+    let mut balances = HashMap::new();
+    balances.insert("USDT".to_string(), 92_968.0);
+    balances.insert("DOGE".to_string(), 81_146.0);
+    balances.insert("XRP".to_string(), 0.0);
+    let obs: HashMap<String, OrderBook> = HashMap::new();
+    let mut fallback = HashMap::new();
+    fallback.insert("DOGE".to_string(), 0.0457);
+    let (eq, unpriced) = Engine::portfolio_equity_valued(&balances, &obs, &fallback);
+    assert!((eq - (92_968.0 + 81_146.0 * 0.0457)).abs() < 0.01, "got {}", eq);
+    assert!(unpriced.is_empty(), "zero balances are ignored: {:?}", unpriced);
+}
+
+#[test]
+fn test_equity_reports_coin_with_no_price_at_all() {
+    let mut balances = HashMap::new();
+    balances.insert("USDT".to_string(), 1000.0);
+    balances.insert("ZZZ".to_string(), 5.0);
+    let (eq, unpriced) = Engine::portfolio_equity_valued(&balances, &HashMap::new(), &HashMap::new());
+    assert_eq!(eq, 1000.0);
+    assert_eq!(unpriced, vec!["ZZZ".to_string()]);
+}
+
+#[test]
+fn test_equity_prefers_live_mid_over_fallback() {
+    let mut balances = HashMap::new();
+    balances.insert("USDT".to_string(), 5000.0);
+    balances.insert("BNB".to_string(), 10.0);
+    let mut obs = HashMap::new();
+    obs.insert("BNB-USDT".to_string(), OrderBook {
+        symbol: "BNB-USDT".to_string(), bids: vec![(599.0, 1.0)], asks: vec![(601.0, 1.0)], timestamp: 0,
+    });
+    let mut fallback = HashMap::new();
+    fallback.insert("BNB".to_string(), 1.0);
+    let (eq, _) = Engine::portfolio_equity_valued(&balances, &obs, &fallback);
+    assert!((eq - 11000.0).abs() < 0.01);
+}

@@ -64,6 +64,30 @@ pub struct TpLevel {
     pub filled: bool,
 }
 
+/// An exit booked at decision time whose order has not filled yet (Dec 2026
+/// audit D5/D8). Each exit order carries its own client id, so its fill can
+/// correct exactly this booking (price + real fee, persisted to trades.db) and
+/// a dropped/rejected exit can be undone (booking reversed, position restored).
+#[derive(Debug, Clone)]
+struct PendingExit {
+    cid: String,
+    close_side: OrderSide,
+    qty_total: f64,
+    qty_open: f64,
+    /// Price the exit was booked at (decision-time mid).
+    px: f64,
+    /// Fee rate used for the booked exit-fee estimate.
+    fee_rate: f64,
+    /// P&L booked into realized_pnl / trades.db at decision time.
+    booked_pnl: f64,
+    /// trades.db row for this exit (None if the journal was unavailable).
+    row_id: Option<i64>,
+    /// Σ fill price × qty so far (actual average exit price).
+    fill_value: f64,
+    /// The position as it was before this exit, to restore if it never fills.
+    restore: TrendPosition,
+}
+
 /// A trend position with direction-aware trailing stop.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrendPosition {
@@ -143,6 +167,7 @@ struct TrendNoTradeCounters {
     score: u64,
     capital: u64,
     positions: u64,
+    cooldown: u64,
 }
 
 /// How long an entry order may rest unfilled before trend cancels it and
@@ -187,10 +212,13 @@ pub struct TrendStrategy {
     /// Exit P&L is booked when the exit is decided (net of estimated fees).
     /// These track exits still awaiting their fill so on_fill can correct the
     /// booked P&L to the real fill price and fee.
-    pending_exit_close_side: Option<OrderSide>,
-    pending_exit_open_qty: f64,
-    pending_exit_px: f64,
-    pending_exit_fee_rate: f64,
+    /// Exits booked but not yet filled, oldest first (see PendingExit).
+    pending_exits: std::collections::VecDeque<PendingExit>,
+    /// Sequence for exit client ids (trend_<pair>_exit_<n>).
+    exit_seq: u64,
+    /// Last content written to the position file ("" = file removed), so an
+    /// unchanged position is not rewritten on every tick (audit D10).
+    last_saved_position: std::sync::Mutex<Option<String>>,
     /// Client ids to cancel on the next engine cycle (stale entries).
     cancel_queue: Vec<String>,
     /// Snapshot captured when the current entry intent was emitted.
@@ -232,6 +260,12 @@ pub struct TrendStrategy {
     /// force-closed open positions on every engine switch.
     force_close_pending: bool,
     no_trade: TrendNoTradeCounters,
+    /// Bar timestamp at the last stop-out (initial, breakeven or trailing stop).
+    /// No new entry until a LATER bar has closed: the entry conditions are
+    /// often still true on the tick after a trail fires, and an immediate
+    /// re-buy undid the trail with a fresh, wider stop and paid fees every
+    /// cycle (Dec 2026 audit D2). In-memory only.
+    stop_exit_bar_ts: Option<i64>,
     /// Shared across all pairs' trend instances: which pairs currently hold a
     /// trend slot (open position or entry order pending). Enforces
     /// `config.max_positions`. None = no cross-pair limit.
@@ -268,10 +302,9 @@ impl TrendStrategy {
             pending_entry_since_ms: 0,
             pending_entry_notional: 0.0,
             entry_seq: 0,
-            pending_exit_close_side: None,
-            pending_exit_open_qty: 0.0,
-            pending_exit_px: 0.0,
-            pending_exit_fee_rate: 0.0,
+            pending_exits: std::collections::VecDeque::new(),
+            exit_seq: 0,
+            last_saved_position: std::sync::Mutex::new(None),
             cancel_queue: Vec::new(),
             entry_attribution: None,
             pending_exit_qty: 0.0,
@@ -285,6 +318,7 @@ impl TrendStrategy {
             entries_suppressed: false,
             force_close_pending: false,
             no_trade: TrendNoTradeCounters::default(),
+            stop_exit_bar_ts: None,
             position_registry: None,
         };
         me.load_position();
@@ -304,11 +338,72 @@ impl TrendStrategy {
     }
 
     /// Remember an exit booked at `px` so its fill can correct the P&L.
-    fn arm_exit_correction(&mut self, position_side: OrderSide, px: f64, qty: f64, fee_rate: f64) {
-        self.pending_exit_close_side = Some(close_side(position_side));
-        self.pending_exit_open_qty += qty;
-        self.pending_exit_px = px;
-        self.pending_exit_fee_rate = fee_rate;
+    /// Register a booked exit (see PendingExit) and return the client id its
+    /// order must carry.
+    fn arm_exit(&mut self, restore: TrendPosition, px: f64, qty: f64, booked_pnl: f64, row_id: Option<i64>) -> String {
+        self.exit_seq += 1;
+        let cid = format!("trend_{}_exit_{}", self.pair, self.exit_seq);
+        self.pending_exits.push_back(PendingExit {
+            cid: cid.clone(),
+            close_side: close_side(restore.side),
+            qty_total: qty,
+            qty_open: qty,
+            px,
+            fee_rate: restore.fee_rate,
+            booked_pnl,
+            row_id,
+            fill_value: 0.0,
+            restore,
+        });
+        cid
+    }
+
+    /// An exit order left the book without (fully) filling — vetoed (e.g. under
+    /// the $5 minimum), rejected as a naked sell, cancelled. The unfilled part
+    /// was booked as sold: reverse that booking and give the quantity back to
+    /// the position, so the coins are managed again instead of orphaned behind
+    /// a phantom sale (audit D8).
+    fn undo_dropped_exit(&mut self, client_order_id: &str) {
+        let Some(i) = self.pending_exits.iter().position(|e| client_order_id.ends_with(&e.cid)) else { return };
+        let pe = self.pending_exits.remove(i).expect("index from position()");
+        let unfilled = pe.qty_open.max(0.0);
+        if unfilled <= 1e-12 {
+            return;
+        }
+        let share = unfilled / pe.qty_total.max(1e-12);
+        let reversed = pe.booked_pnl * share;
+        self.realized_pnl -= reversed;
+        if let Some(row) = pe.row_id {
+            if share >= 1.0 - 1e-9 {
+                crate::strategy::trade_journal::delete_unified(row);
+            } else {
+                let avg_px = pe.fill_value / (pe.qty_total - unfilled).max(1e-12);
+                crate::strategy::trade_journal::adjust_unified(row, -reversed, avg_px, 0.0);
+            }
+        }
+        self.pending_exit_qty = (self.pending_exit_qty - unfilled).max(0.0);
+        match self.position.as_mut() {
+            Some(pos) => pos.remaining_qty += unfilled,
+            None => {
+                let mut pos = pe.restore.clone();
+                pos.remaining_qty = unfilled;
+                self.position = Some(pos);
+            }
+        }
+        warn!("[{}] Exit order {} dropped unfilled — reversed ${:.2} booked P&L and restored {:.6} to the position",
+            self.pair, pe.cid, reversed, unfilled);
+        self.sync_position_slot();
+        self.save_position();
+    }
+
+    /// True when `cid` (possibly owner-tagged) is one of this instance's exit orders.
+    fn is_exit_cid(&self, cid: &str) -> bool {
+        cid.contains(&format!("trend_{}_exit_", self.pair))
+    }
+
+    /// Fees booked with an exit: the entry-fee share plus the estimated exit fee.
+    fn booked_fees(pos: &TrendPosition, px: f64, qty: f64) -> f64 {
+        pos.entry_fee_per_unit * qty + pos.fee_rate * px * qty
     }
 
     /// Forget the outstanding entry (filled, cancelled or superseded).
@@ -366,11 +461,15 @@ impl TrendStrategy {
         stop_loss: f64,
         take_profit: f64,
         r_multiple: Option<f64>,
+        fees: Option<f64>,
     ) -> crate::strategy::trade_journal::TradeContext {
         let mut ctx = crate::strategy::trade_journal::TradeContext {
             sl_price: Some(stop_loss),
             tp_price: Some(take_profit),
             r_multiple,
+            fees,
+            // Trend P&L is already net of its real fees: no second deduction.
+            pnl_is_net: true,
             ..Default::default()
         };
         if let Some(attribution) = &self.entry_attribution {
@@ -396,14 +495,16 @@ impl TrendStrategy {
         exit_reason: &str,
         now_ts: i64,
         entry_time: i64,
-    ) {
+        fees: f64,
+    ) -> Option<i64> {
         let duration = duration_minutes(now_ts, entry_time);
         let side_str = match side { OrderSide::Buy => "BUY", OrderSide::Sell => "SELL" };
-        // Real audit context: the actual stop/take-profit used + realized R.
-        let risk = (entry_price - stop_loss).abs() * amount;
-        let r_multiple = if risk > 0.0 { Some(pnl / risk) } else { None };
-        let ctx = self.build_close_context(stop_loss, take_profit, r_multiple);
-        crate::strategy::trade_journal::log_unified("trend", &self.pair, Some(side_str), Some(entry_price), Some(exit_price), Some(amount), pnl, Some(exit_reason), Some(duration), &ctx);
+        // Realized R against the ORIGINAL risk (entry → initial stop). After the
+        // breakeven move the current stop equals the entry, so measuring from it
+        // left r_multiple empty for exactly the winning trades (audit D11).
+        let r_multiple = realized_r(pnl, amount, self.position_initial_risk, entry_price, stop_loss);
+        let ctx = self.build_close_context(stop_loss, take_profit, r_multiple, Some(fees));
+        crate::strategy::trade_journal::log_unified("trend", &self.pair, Some(side_str), Some(entry_price), Some(exit_price), Some(amount), pnl, Some(exit_reason), Some(duration), &ctx)
     }
     pub fn update_indicators(&mut self, bar: &Bar) {
         self.ema_fast.update(bar.close);
@@ -519,6 +620,14 @@ impl TrendStrategy {
     }
 
     /// Activate — enter when score meets threshold AND direction is clear.
+    /// True while no bar has closed since the last stop-out (see stop_exit_bar_ts).
+    fn in_stop_cooldown(&self) -> bool {
+        match self.stop_exit_bar_ts {
+            Some(at) => self.last_bar_ts.unwrap_or(i64::MIN) <= at,
+            None => false,
+        }
+    }
+
     fn should_activate(&self, price: f64, regime: Option<MarketRegime>, conf: f64) -> bool {
         self.activation_block_reason(price, regime, conf).is_none()
     }
@@ -578,11 +687,28 @@ impl TrendStrategy {
                 regime_attribution: self.entry_attribution.clone(),
             };
             match serde_json::to_string_pretty(&state) {
-                Ok(json) => { let _ = fs::write(&path, json); }
+                Ok(json) => {
+                    let mut last = self.last_saved_position.lock().unwrap();
+                    if last.as_deref() == Some(json.as_str()) {
+                        return; // unchanged since the last write
+                    }
+                    // Atomic replace: a crash mid-write must not leave a torn
+                    // file that the next boot cannot parse (losing the position).
+                    let tmp = path.with_extension("json.tmp");
+                    match fs::write(&tmp, &json).and_then(|_| fs::rename(&tmp, &path)) {
+                        Ok(()) => *last = Some(json),
+                        Err(e) => warn!("Failed to save trend position for {}: {}", self.pair, e),
+                    }
+                }
                 Err(e) => warn!("Failed to serialize trend position for {}: {}", self.pair, e),
             }
         } else {
+            let mut last = self.last_saved_position.lock().unwrap();
+            if last.as_deref() == Some("") {
+                return;
+            }
             let _ = fs::remove_file(&path);
+            *last = Some(String::new());
         }
     }
 
@@ -700,6 +826,10 @@ impl Strategy for TrendStrategy {
         if self.pending_entry.is_some() && self.is_entry_cid(client_order_id) {
             info!("[{}] Entry order {} dropped without a fill — clearing it", self.pair, client_order_id);
             self.clear_pending_entry();
+            return;
+        }
+        if self.is_exit_cid(client_order_id) {
+            self.undo_dropped_exit(client_order_id);
         }
     }
 
@@ -820,17 +950,18 @@ impl Strategy for TrendStrategy {
                 let tp_target = pos.tp_levels.last().map(|t| t.price).unwrap_or(entry);
                 let et = pos.entry_time;
                 let pnl = net_trade_pnl(side, entry, current_price, qty, pos.entry_fee_per_unit, pos.fee_rate);
-                self.arm_exit_correction(side, current_price, qty, pos.fee_rate);
                 self.realized_pnl += pnl;
                 self.pending_entry = None;
                 self.pending_exit_qty = 0.0;
-                self.log_close(side, entry, current_price, qty, pnl, sl, tp_target, "force_flat", ctx.timestamp, et);
+                let fees = Self::booked_fees(&pos, current_price, qty);
+                let row = self.log_close(side, entry, current_price, qty, pnl, sl, tp_target, "force_flat", ctx.timestamp, et, fees);
+                let cid = self.arm_exit(pos.clone(), current_price, qty, pnl, row);
                 self.notify_exit(current_price, pnl, "force_flat");
                 let (_ot, price_opt) = exit_order_req(perp_attached, side, current_price);
                 orders.push(OrderRequest {
                     symbol: self.pair.clone(), side: close_side(side), reduce_only: true,
                     order_type: OrderTypeReq::Market, price: price_opt,
-                    quantity: qty, time_in_force: Some(TimeInForceReq::Gtc), client_order_id: None,
+                    quantity: qty, time_in_force: Some(TimeInForceReq::Gtc), client_order_id: Some(cid),
                 });
                 self.save_position();
             }
@@ -998,22 +1129,26 @@ impl Strategy for TrendStrategy {
                 let entry = pos.entry_price;
                 let qty = pos.remaining_qty;
                 let pnl = net_trade_pnl(side, entry, current_price, qty, pos.entry_fee_per_unit, pos.fee_rate);
-                let fee_rate = pos.fee_rate;
                 let is_breakeven = (effective_stop - pos.entry_price).abs() < 1e-9;
                 let reason = if is_breakeven { "breakeven_stop" } else { "trailing_stop" };
-                self.arm_exit_correction(side, current_price, qty, fee_rate);
+                let before = pos.clone();
+                let fees = Self::booked_fees(&before, current_price, qty);
+                self.stop_exit_bar_ts = Some(self.last_bar_ts.unwrap_or(i64::MIN));
                 self.realized_pnl += pnl;
                 self.position = None;
                 self.pending_entry = None;
                 self.pending_exit_qty = 0.0;
-                if let Some((s, ep, sl, tp_target, et)) = snap {
-                    self.log_close(s, ep, current_price, qty, pnl, sl, tp_target, reason, ctx.timestamp, et);
-                }
+                let row = match snap {
+                    Some((s, ep, sl, tp_target, et)) =>
+                        self.log_close(s, ep, current_price, qty, pnl, sl, tp_target, reason, ctx.timestamp, et, fees),
+                    None => None,
+                };
+                let cid = self.arm_exit(before, current_price, qty, pnl, row);
                 self.notify_exit(current_price, pnl, reason);
                 orders.push(OrderRequest {
                     symbol: self.pair.clone(), side: close_side(side), reduce_only: true,
                     order_type: OrderTypeReq::Market, price: None,
-                    quantity: qty, time_in_force: Some(TimeInForceReq::Gtc), client_order_id: None,
+                    quantity: qty, time_in_force: Some(TimeInForceReq::Gtc), client_order_id: Some(cid),
                 });
                 self.save_position();
                 return Ok(orders);
@@ -1024,19 +1159,21 @@ impl Strategy for TrendStrategy {
             let tp_entry = pos.entry_price;
             let tp_fee_pu = pos.entry_fee_per_unit;
             let tp_fee_rate = pos.fee_rate;
-            let mut tp_exits: Vec<(f64, f64, &'static str)> = Vec::new();
-            for (idx, tp) in pos.tp_levels.iter_mut().enumerate() {
-                if tp.filled { continue; }
-                if tp_hit(tp_side, current_price, tp.price) {
-                    let sell_qty = pos.remaining_qty * tp.close_pct;
+            // (qty, pnl, reason, position before the slice, order index)
+            let mut tp_exits: Vec<(f64, f64, &'static str, TrendPosition, usize)> = Vec::new();
+            for idx in 0..pos.tp_levels.len() {
+                if pos.tp_levels[idx].filled { continue; }
+                if tp_hit(tp_side, current_price, pos.tp_levels[idx].price) {
+                    let sell_qty = pos.remaining_qty * pos.tp_levels[idx].close_pct;
                     if sell_qty > 0.0 {
-                        tp.filled = true;
+                        let before = pos.clone();
+                        pos.tp_levels[idx].filled = true;
                         pos.remaining_qty -= sell_qty;
                         let pnl = net_trade_pnl(tp_side, tp_entry, current_price, sell_qty, tp_fee_pu, tp_fee_rate);
                         self.realized_pnl += pnl;
                         self.pending_exit_qty += sell_qty;
                         let reason = if idx == 0 { "tp1" } else { "tp2" };
-                        tp_exits.push((sell_qty, pnl, reason));
+                        tp_exits.push((sell_qty, pnl, reason, before, orders.len()));
                         let (ot, price_opt) = exit_order_req(perp_attached, tp_side, current_price);
                         orders.push(OrderRequest {
                             symbol: self.pair.clone(), side: close_side(tp_side), reduce_only: true,
@@ -1047,15 +1184,18 @@ impl Strategy for TrendStrategy {
                     }
                 }
             }
-            // Journal TP fills now that `pos` is no longer borrowed.
-            for (qty, _, _) in &tp_exits {
-                self.arm_exit_correction(tp_side, current_price, *qty, tp_fee_rate);
-            }
-            for (qty, pnl, reason) in &tp_exits {
-                if let Some((s, ep, sl, tp_target, et)) = snap {
-                    self.log_close(s, ep, current_price, *qty, *pnl, sl, tp_target, reason, ctx.timestamp, et);
-                }
-                self.notify_exit(current_price, *pnl, reason);
+            // Journal TP fills now that `pos` is no longer borrowed, and tag each
+            // TP order with its exit id.
+            for (qty, pnl, reason, before, order_idx) in tp_exits {
+                let fees = Self::booked_fees(&before, current_price, qty);
+                let row = match snap {
+                    Some((s, ep, sl, tp_target, et)) =>
+                        self.log_close(s, ep, current_price, qty, pnl, sl, tp_target, reason, ctx.timestamp, et, fees),
+                    None => None,
+                };
+                let cid = self.arm_exit(before, current_price, qty, pnl, row);
+                orders[order_idx].client_order_id = Some(cid);
+                self.notify_exit(current_price, pnl, reason);
             }
             if self.position.is_none() { return Ok(orders); }
 
@@ -1068,21 +1208,24 @@ impl Strategy for TrendStrategy {
                     let entry = pos.entry_price;
                     let qty = pos.remaining_qty;
                     let pnl = net_trade_pnl(side, entry, current_price, qty, pos.entry_fee_per_unit, pos.fee_rate);
-                    let fee_rate = pos.fee_rate;
-                    self.arm_exit_correction(side, current_price, qty, fee_rate);
+                    let before = pos.clone();
+                    let fees = Self::booked_fees(&before, current_price, qty);
                     self.realized_pnl += pnl;
                     self.position = None;
                     self.pending_entry = None;
                     self.pending_exit_qty = 0.0;
-                    if let Some((s, ep, sl, tp_target, et)) = snap {
-                        self.log_close(s, ep, current_price, qty, pnl, sl, tp_target, "signal_exit", ctx.timestamp, et);
-                    }
+                    let row = match snap {
+                        Some((s, ep, sl, tp_target, et)) =>
+                            self.log_close(s, ep, current_price, qty, pnl, sl, tp_target, "signal_exit", ctx.timestamp, et, fees),
+                        None => None,
+                    };
+                    let cid = self.arm_exit(before, current_price, qty, pnl, row);
                     self.notify_exit(current_price, pnl, "signal_exit");
                     let (ot, price_opt) = exit_order_req(perp_attached, side, current_price);
                     orders.push(OrderRequest {
                         symbol: self.pair.clone(), side: close_side(side), reduce_only: true,
                         order_type: ot, price: price_opt,
-                        quantity: qty, time_in_force: Some(TimeInForceReq::Gtc), client_order_id: None,
+                        quantity: qty, time_in_force: Some(TimeInForceReq::Gtc), client_order_id: Some(cid),
                     });
                     self.save_position();
                     return Ok(orders);
@@ -1134,6 +1277,8 @@ impl Strategy for TrendStrategy {
                 self.no_trade.suppressed += 1;
             } else if entry_blocked_by_regime {
                 self.no_trade.regime += 1;
+            } else if self.in_stop_cooldown() {
+                self.no_trade.cooldown += 1;
             } else if let Some(reason) = self.activation_block_reason(current_price, ctx.regime, ctx.regime_confidence) {
                 if reason.starts_with("direction") {
                     self.no_trade.direction += 1;
@@ -1294,20 +1439,35 @@ impl Strategy for TrendStrategy {
         // (for example, an external/manual reduce order); only that excess
         // reconciles against the position here.
         // Correct an exit booked at decision time to its real fill price and fee.
-        if let Some(cs) = self.pending_exit_close_side {
-            if fill.side == cs && self.pending_exit_open_qty > 0.0 {
-                let q = fill.quantity.min(self.pending_exit_open_qty);
+        // Match the fill to its booked exit by client id; untagged fills (legacy
+        // / tests) fall back to the oldest open exit on the same side.
+        let exit_idx = match fill.client_order_id.as_deref() {
+            Some(c) if self.is_exit_cid(c) => self.pending_exits.iter().position(|e| c.ends_with(&e.cid)),
+            _ => self.pending_exits.iter().position(|e| e.close_side == fill.side && e.qty_open > 0.0),
+        };
+        if let Some(i) = exit_idx {
+            let full_exit_booked = self.position.is_none();
+            let pe = &mut self.pending_exits[i];
+            if fill.side == pe.close_side && pe.qty_open > 0.0 {
+                let q = fill.quantity.min(pe.qty_open);
                 // closing a long sells (+), closing a short buys (−)
-                let dir = if cs == OrderSide::Sell { 1.0 } else { -1.0 };
+                let dir = if pe.close_side == OrderSide::Sell { 1.0 } else { -1.0 };
                 let fee_share = if fill.quantity > 0.0 { fill.fee * q / fill.quantity } else { 0.0 };
-                let est_fee = self.pending_exit_fee_rate * self.pending_exit_px * q;
-                self.realized_pnl += dir * (fill.price - self.pending_exit_px) * q - (fee_share - est_fee);
-                self.pending_exit_open_qty -= q;
-                if self.pending_exit_open_qty <= 1e-12 {
-                    self.pending_exit_open_qty = 0.0;
-                    self.pending_exit_close_side = None;
+                let est_fee = pe.fee_rate * pe.px * q;
+                let delta = dir * (fill.price - pe.px) * q - (fee_share - est_fee);
+                self.realized_pnl += delta;
+                pe.qty_open -= q;
+                pe.fill_value += fill.price * q;
+                // Persist the correction so trades.db (and the realized P&L
+                // re-seeded from it at boot) reflect the real exit (audit D5).
+                if let Some(row) = pe.row_id {
+                    let avg_px = (pe.fill_value + pe.px * pe.qty_open.max(0.0)) / pe.qty_total.max(1e-12);
+                    crate::strategy::trade_journal::adjust_unified(row, delta, avg_px, fee_share - est_fee);
                 }
-                if self.position.is_none() {
+                if pe.qty_open <= 1e-12 {
+                    self.pending_exits.remove(i);
+                }
+                if full_exit_booked {
                     // full exit: already booked; nothing left to reconcile
                     self.save_position();
                     return Ok(Vec::new());
@@ -1387,9 +1547,9 @@ impl Strategy for TrendStrategy {
             let reason = self.activation_block_reason(ref_price, None, 0.0).unwrap_or_else(|| "Ready".to_string());
             let skips = &self.no_trade;
             let skip_summary = format!(
-                "skips w:{} q:{} r:{} p:{} m:{} d:{} a:{} s:{} c:{} n:{}",
+                "skips w:{} q:{} r:{} p:{} m:{} d:{} a:{} s:{} c:{} n:{} k:{}",
                 skips.warmup, skips.no_quote, skips.replay, skips.suppressed, skips.regime,
-                skips.direction, skips.adx, skips.score, skips.capital, skips.positions
+                skips.direction, skips.adx, skips.score, skips.capital, skips.positions, skips.cooldown
             );
             (
                 "WAITING".to_string(),
@@ -1428,6 +1588,14 @@ fn close_side(side: OrderSide) -> OrderSide {
 /// Long: (exit-entry)·qty. Short: (entry-exit)·qty.
 /// Exit P&L net of the entry fee share and an estimated exit fee (same fee
 /// rate as the entry fill). Corrected to the real fill on the exit fill.
+/// Realized R: P&L over the ORIGINAL risk (qty × |entry − initial stop|).
+/// Falls back to the current stop only when the initial risk is unknown.
+fn realized_r(pnl: f64, qty: f64, initial_unit_risk: f64, entry: f64, current_stop: f64) -> Option<f64> {
+    let unit = if initial_unit_risk > 0.0 { initial_unit_risk } else { (entry - current_stop).abs() };
+    let risk = unit * qty;
+    if risk > 0.0 { Some(pnl / risk) } else { None }
+}
+
 fn net_trade_pnl(side: OrderSide, entry_price: f64, exit_price: f64, qty: f64,
                  entry_fee_per_unit: f64, fee_rate: f64) -> f64 {
     trade_pnl(side, entry_price, exit_price, qty) - entry_fee_per_unit * qty - fee_rate * exit_price * qty
@@ -1820,6 +1988,117 @@ mod tests {
         assert!((orders[0].quantity - 2.0).abs() < 1e-9, "full quantity exited");
     }
 
+    /// Dec 2026 audit D2: after a stop-out, no new entry until a later bar
+    /// has closed (the conditions often still pass on the very next tick).
+    #[test]
+    fn no_reentry_until_a_new_bar_after_stop_out() {
+        let mut s = warmed_strategy(false);
+        let long_stop = s.calculate_stop_loss(100.0, OrderSide::Buy);
+        s.position = Some(TrendPosition {
+            side: OrderSide::Buy, entry_price: 100.0, stop_loss: long_stop,
+            quantity: 2.0, remaining_qty: 2.0, trailing_stop: None,
+            highest_since_entry: 100.0, lowest_since_entry: 100.0, tp_levels: vec![],
+            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0, entry_fee_per_unit: 0.0, fee_rate: 0.0,
+        });
+        let _ = run_tick(&mut s, tick_at(long_stop));
+        assert!(s.position.is_none(), "stopped out");
+        assert!(s.in_stop_cooldown(), "cooldown armed by the stop-out");
+
+        let orders = run_tick(&mut s, tick_at(100.0));
+        assert!(orders.is_empty(), "no re-entry on the next tick");
+        assert!(s.no_trade.cooldown >= 1, "skip counted as cooldown");
+
+        s.last_bar_ts = Some(s.last_bar_ts.unwrap_or(0) + 3_600_000);
+        assert!(!s.in_stop_cooldown(), "a newer closed bar lifts the cooldown");
+    }
+
+    /// Dec 2026 audit D8: a stop exit whose order is dropped (vetoed under the
+    /// $5 minimum, rejected as a naked sell…) must not stay booked as a sale.
+    #[test]
+    fn dropped_exit_is_reversed_and_position_restored() {
+        let mut s = warmed_strategy(false);
+        let long_stop = s.calculate_stop_loss(100.0, OrderSide::Buy);
+        s.position = Some(TrendPosition {
+            side: OrderSide::Buy, entry_price: 100.0, stop_loss: long_stop,
+            quantity: 2.0, remaining_qty: 2.0, trailing_stop: None,
+            highest_since_entry: 100.0, lowest_since_entry: 100.0, tp_levels: vec![],
+            entry_time: 1_700_000_000_000, restored: false, last_funding_time: 0, entry_fee_per_unit: 0.0, fee_rate: 0.0,
+        });
+        s.realized_pnl = 0.0;
+        let orders = run_tick(&mut s, tick_at(long_stop));
+        assert!(s.position.is_none());
+        assert!(s.realized_pnl < 0.0, "stop booked a loss");
+        let cid = orders[0].client_order_id.clone().expect("exit carries its own id");
+        assert!(cid.starts_with("trend_") && cid.contains("_exit_"), "{}", cid);
+
+        s.on_order_dropped(&cid);
+        assert!(s.realized_pnl.abs() < 1e-9, "booking reversed: {}", s.realized_pnl);
+        let pos = s.position.as_ref().expect("position restored");
+        assert!((pos.remaining_qty - 2.0).abs() < 1e-9);
+        assert!(s.pending_exits.is_empty());
+    }
+
+    /// Dec 2026 audit D5: two exits in flight each keep their own booked price;
+    /// a fill tagged with an exit id corrects exactly that exit.
+    #[test]
+    fn overlapping_exits_keep_their_own_booked_price() {
+        let mut s = warmed_strategy(false);
+        let restore = TrendPosition {
+            side: OrderSide::Buy, entry_price: 100.0, stop_loss: 95.0,
+            quantity: 2.0, remaining_qty: 2.0, trailing_stop: None,
+            highest_since_entry: 100.0, lowest_since_entry: 100.0, tp_levels: vec![],
+            entry_time: 0, restored: false, last_funding_time: 0, entry_fee_per_unit: 0.0, fee_rate: 0.0,
+        };
+        s.realized_pnl = 0.0;
+        let a = s.arm_exit(restore.clone(), 110.0, 1.0, 10.0, None);
+        let b = s.arm_exit(restore, 105.0, 1.0, 5.0, None);
+        s.realized_pnl = 15.0;
+        // b fills first, 1 below its booked 105.
+        run_fill(&mut s, entry_fill(Some(&format!("owner:2#{b}")), OrderSide::Sell, 104.0, 1.0));
+        assert!((s.realized_pnl - 14.0).abs() < 1e-9, "corrected against b's price: {}", s.realized_pnl);
+        assert_eq!(s.pending_exits.len(), 1);
+        assert_eq!(s.pending_exits[0].cid, a);
+    }
+
+    /// Dec 2026 audit D10: the position file is replaced atomically (no torn
+    /// file, no leftover temp) and an unchanged position is not rewritten.
+    #[test]
+    fn position_file_written_atomically_and_only_on_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tg = crate::notifications::TelegramBot::new("", "");
+        let mut s = TrendStrategy::new_with_state_dir("ATOM-USDT", &base_test_config(), tg, tmp.path().to_str().unwrap());
+        s.position = Some(TrendPosition {
+            side: OrderSide::Buy, entry_price: 10.0, stop_loss: 9.0,
+            quantity: 1.0, remaining_qty: 1.0, trailing_stop: None,
+            highest_since_entry: 10.0, lowest_since_entry: 10.0, tp_levels: vec![],
+            entry_time: 0, restored: false, last_funding_time: 0, entry_fee_per_unit: 0.0, fee_rate: 0.0,
+        });
+        s.save_position();
+        let path = s.position_file_path();
+        assert!(path.exists());
+        assert!(!path.with_extension("json.tmp").exists(), "no temp file left behind");
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        s.save_position();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime, "unchanged → not rewritten");
+        s.position.as_mut().unwrap().trailing_stop = Some(9.5);
+        s.save_position();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("9.5"));
+        s.position = None;
+        s.save_position();
+        assert!(!path.exists(), "flat → file removed");
+    }
+
+    /// Dec 2026 audit D11: after the breakeven move the stop equals the entry;
+    /// R must still be measured against the original risk.
+    #[test]
+    fn r_multiple_uses_original_risk_after_breakeven() {
+        // entry 100, initial stop 95 (risk 5/unit), stop now at breakeven (100).
+        assert_eq!(realized_r(20.0, 2.0, 5.0, 100.0, 100.0), Some(2.0));
+        assert_eq!(realized_r(20.0, 2.0, 0.0, 100.0, 100.0), None, "unknown risk and zero distance");
+        assert_eq!(realized_r(-10.0, 2.0, 0.0, 100.0, 95.0), Some(-1.0), "fallback to current stop");
+    }
+
     // ── helpers for the on_tick flow tests above ──
 
     fn registry_with(pairs: &[&str]) -> std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>> {
@@ -1886,6 +2165,7 @@ mod tests {
             regime_gate: false, min_regime_confidence: 0.55,
             enabled_pairs: Vec::new(),
             max_positions: 0,
+            enabled: None,
         }
     }
 
@@ -2383,7 +2663,7 @@ mod tests {
             ml_age_ms: Some(25),
             ..Default::default()
         });
-        let context = strategy.build_close_context(95.0, 110.0, Some(0.5));
+        let context = strategy.build_close_context(95.0, 110.0, Some(0.5), None);
         let value: serde_json::Value =
             serde_json::from_str(context.context_json.as_deref().unwrap()).unwrap();
         assert_eq!(value["regime_model_version"], "rf-v1");
@@ -2546,6 +2826,6 @@ mod tests {
         x.fee = 0.6;
         run_fill(&mut s, x);
         assert!((s.realized_pnl - (99.0 - 0.5 - 0.6)).abs() < 1e-9, "corrected {}", s.realized_pnl);
-        assert!(s.pending_exit_close_side.is_none());
+        assert!(s.pending_exits.is_empty());
     }
 }

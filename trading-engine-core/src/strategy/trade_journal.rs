@@ -92,6 +92,10 @@ pub struct TradeContext {
     pub fees: Option<f64>,
     pub r_multiple: Option<f64>,
     pub context_json: Option<String>,
+    /// The caller already booked `pnl` net of its real fees (trend, since
+    /// 74d75f7). The flat 0.1%-per-side estimate is then NOT subtracted again
+    /// (Dec 2026 audit: trend rows in trades.db were charged fees twice).
+    pub pnl_is_net: bool,
 }
 
 /// Snapshot of regime and routing decisions at the entry intent. Optional
@@ -233,12 +237,15 @@ impl UnifiedTradeJournal {
         exit_reason: Option<&str>,
         duration_mins: Option<i64>,
         ctx: &TradeContext,
-    ) {
+    ) -> Option<i64> {
         // Subtract round-trip fees (0.1% maker each side = 0.2%) from the
         // gross P&L so /pnl_all and /trades show NET profit. The paper engine
         // already deducts fees from the balance; this makes the reporting match.
+        // Callers that already booked net P&L say so with ctx.pnl_is_net.
         const FEE_RATE: f64 = 0.001; // per side
-        let (net_pnl, computed_fees) = if let (Some(ep), Some(xp), Some(qty)) = (entry_price, exit_price, quantity) {
+        let (net_pnl, computed_fees) = if ctx.pnl_is_net {
+            (pnl, None)
+        } else if let (Some(ep), Some(xp), Some(qty)) = (entry_price, exit_price, quantity) {
             let notional = (ep * qty) + (xp * qty); // entry + exit notional
             (pnl - (notional * FEE_RATE), Some(notional * FEE_RATE))
         } else {
@@ -246,7 +253,7 @@ impl UnifiedTradeJournal {
         };
         let fees = ctx.fees.or(computed_fees);
         let conn = self.conn.lock().unwrap();
-        if let Err(e) = conn.execute(
+        match conn.execute(
             "INSERT OR IGNORE INTO trades
              (timestamp, engine, pair, side, entry_price, exit_price, quantity, pnl, exit_reason,
               duration_mins, sl_price, tp_price, signal_score, regime_at_entry, entry_reason,
@@ -259,7 +266,32 @@ impl UnifiedTradeJournal {
                 fees, ctx.r_multiple, ctx.context_json,
             ],
         ) {
-            error!("Unified journal write failed: {}", e);
+            Ok(n) if n > 0 => Some(conn.last_insert_rowid()),
+            Ok(_) => None,
+            Err(e) => {
+                error!("Unified journal write failed: {}", e);
+                None
+            }
+        }
+    }
+
+    /// Correct a booked row once the real fill is known: add `pnl_delta` and
+    /// `fee_delta`, and set the actual exit price.
+    pub fn adjust_trade(&self, row_id: i64, pnl_delta: f64, exit_price: f64, fee_delta: f64) {
+        let conn = self.conn.lock().unwrap();
+        if let Err(e) = conn.execute(
+            "UPDATE trades SET pnl = pnl + ?1, exit_price = ?2, fees = COALESCE(fees, 0) + ?3 WHERE id = ?4",
+            rusqlite::params![pnl_delta, exit_price, fee_delta, row_id],
+        ) {
+            error!("Unified journal adjust failed (row {}): {}", row_id, e);
+        }
+    }
+
+    /// Remove a booked row whose exit order never executed.
+    pub fn delete_trade(&self, row_id: i64) {
+        let conn = self.conn.lock().unwrap();
+        if let Err(e) = conn.execute("DELETE FROM trades WHERE id = ?1", rusqlite::params![row_id]) {
+            error!("Unified journal delete failed (row {}): {}", row_id, e);
         }
     }
 
@@ -575,10 +607,24 @@ pub fn log_unified(
     exit_reason: Option<&str>,
     duration_mins: Option<i64>,
     ctx: &TradeContext,
-) {
+) -> Option<i64> {
     let journal = JOURNAL.get_or_init(|| UnifiedTradeJournal::new().ok());
-    if let Some(j) = journal.as_ref() {
-        j.log_trade(engine, pair, side, entry_price, exit_price, quantity, pnl, exit_reason, duration_mins, ctx);
+    journal.as_ref().and_then(|j| {
+        j.log_trade(engine, pair, side, entry_price, exit_price, quantity, pnl, exit_reason, duration_mins, ctx)
+    })
+}
+
+/// See UnifiedTradeJournal::adjust_trade (no-op if the journal is unavailable).
+pub fn adjust_unified(row_id: i64, pnl_delta: f64, exit_price: f64, fee_delta: f64) {
+    if let Some(j) = JOURNAL.get_or_init(|| UnifiedTradeJournal::new().ok()).as_ref() {
+        j.adjust_trade(row_id, pnl_delta, exit_price, fee_delta);
+    }
+}
+
+/// See UnifiedTradeJournal::delete_trade (no-op if the journal is unavailable).
+pub fn delete_unified(row_id: i64) {
+    if let Some(j) = JOURNAL.get_or_init(|| UnifiedTradeJournal::new().ok()).as_ref() {
+        j.delete_trade(row_id);
     }
 }
 
@@ -922,6 +968,7 @@ mod tests {
             fees: Some(0.62),
             r_multiple: Some(1.0),
             context_json: Some(r#"{"factors":["ema30>40","rsi58"]}"#.into()),
+            pnl_is_net: false,
         };
         j.log_trade(
             "trend", "ETH-USDT", Some("buy"), Some(1800.0), Some(1850.0), Some(2.0),
@@ -1010,5 +1057,34 @@ mod tests {
         assert_eq!(value["router_engine"], "trend");
         assert_eq!(value["router_size_mult"], 1.25);
         assert_eq!(value["ml_age_ms"], 25);
+    }
+
+    /// Dec 2026 audit: trend books P&L net of its real fees; the journal must
+    /// not subtract the flat 0.1%/side estimate again. Rows can be corrected
+    /// to the real fill and removed when the exit never executed.
+    #[test]
+    fn net_pnl_rows_are_not_charged_twice_and_can_be_adjusted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = UnifiedTradeJournal::new_at(tmp.path().join("trades.db")).unwrap();
+        let net = TradeContext { pnl_is_net: true, fees: Some(1.0), ..Default::default() };
+        let id = j.log_trade("trend", "BNB-USDT", Some("BUY"), Some(600.0), Some(610.0), Some(1.0),
+            9.0, Some("trailing_stop"), Some(5), &net).expect("row id");
+        let gross = TradeContext::default();
+        j.log_trade("grid", "BNB-USDT", Some("BUY"), Some(600.0), Some(610.0), Some(1.0),
+            10.0, Some("grid_sell"), None, &gross).expect("row id");
+        let pnl_of = |id: i64| -> f64 {
+            let c = j.conn.lock().unwrap();
+            c.query_row("SELECT pnl FROM trades WHERE id=?1", [id], |r| r.get(0)).unwrap()
+        };
+        assert!((pnl_of(id) - 9.0).abs() < 1e-9, "net row kept as booked");
+        j.adjust_trade(id, -0.5, 609.5, 0.2);
+        assert!((pnl_of(id) - 8.5).abs() < 1e-9);
+        j.delete_trade(id);
+        let n: i64 = j.conn.lock().unwrap()
+            .query_row("SELECT COUNT(*) FROM trades WHERE engine='trend'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+        let g: f64 = j.conn.lock().unwrap()
+            .query_row("SELECT pnl FROM trades WHERE engine='grid'", [], |r| r.get(0)).unwrap();
+        assert!((g - (10.0 - 1.21)).abs() < 1e-9, "gross callers still get the estimate: {}", g);
     }
 }

@@ -13,6 +13,27 @@ use crate::models::bar::Bar;
 /// Maximum bars kept per symbol (rolling window).
 pub const MAX_BARS_PER_PAIR: usize = 500;
 
+/// Bar length in ms for a Binance interval ("1m", "5m", "1h", "4h", "1d", "1w").
+pub fn interval_ms(tf: &str) -> Option<i64> {
+    let (num, unit) = tf.split_at(tf.len().checked_sub(1)?);
+    let n: i64 = num.parse().ok()?;
+    let unit_ms = match unit {
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        "w" => 604_800_000,
+        _ => return None,
+    };
+    Some(n * unit_ms)
+}
+
+/// Only bars that have closed by `now_ms`. A REST kline response ends with the
+/// still-open bar, whose high/low/close are partial; feeding it to the
+/// indicators as if closed skewed them (Dec 2026 audit D6).
+pub fn closed_only(bars: Vec<Bar>, now_ms: i64, interval_ms: i64) -> Vec<Bar> {
+    bars.into_iter().filter(|b| b.timestamp + interval_ms <= now_ms).collect()
+}
+
 /// Thread-safe, cloneable bar cache shared between Engine and AppState.
 #[derive(Clone)]
 pub struct BarCache {
@@ -37,10 +58,41 @@ impl BarCache {
     pub async fn push_closed_bar(&self, key: String, bar: Bar) {
         let mut map = self.inner.write().await;
         let v = map.entry(key).or_default();
+        // A bar already in the series (e.g. backfilled over REST just before
+        // the WS close arrived) is not appended twice.
+        if v.last().map_or(false, |last| bar.timestamp <= last.timestamp) {
+            return;
+        }
         v.push(bar);
         if v.len() > MAX_BARS_PER_PAIR {
             v.drain(0..v.len() - MAX_BARS_PER_PAIR);
         }
+    }
+
+    /// Open time of the newest bar for `key` (exact key).
+    pub async fn last_timestamp(&self, key: &str) -> Option<i64> {
+        self.inner.read().await.get(key).and_then(|v| v.last()).map(|b| b.timestamp)
+    }
+
+    /// Append the bars newer than the newest one held (in time order), so a gap
+    /// left by a restart or a missed WS close is filled (Dec 2026 audit D6).
+    pub async fn merge_newer(&self, key: String, mut bars: Vec<Bar>) -> usize {
+        bars.sort_by_key(|b| b.timestamp);
+        let mut map = self.inner.write().await;
+        let v = map.entry(key).or_default();
+        let mut last = v.last().map(|b| b.timestamp);
+        let mut added = 0;
+        for b in bars {
+            if last.map_or(true, |t| b.timestamp > t) {
+                last = Some(b.timestamp);
+                v.push(b);
+                added += 1;
+            }
+        }
+        if v.len() > MAX_BARS_PER_PAIR {
+            v.drain(0..v.len() - MAX_BARS_PER_PAIR);
+        }
+        added
     }
 
     /// Lookup with dash/no-dash fallback. Returns up to `limit` most recent.
@@ -210,5 +262,45 @@ mod tests {
         assert_eq!(insert_dash("BTCUSDT"), "BTC-USDT");
         assert_eq!(insert_dash("ETHBTC"), "ETH-BTC");
         assert_eq!(insert_dash("DOGE-USDT"), "DOGE-USDT"); // already has dash
+    }
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::*;
+
+    fn bar(ts: i64) -> Bar { Bar::new(1.0, 1.0, 1.0, 1.0, 1.0, ts) }
+
+    #[test]
+    fn interval_parsing() {
+        assert_eq!(interval_ms("1h"), Some(3_600_000));
+        assert_eq!(interval_ms("5m"), Some(300_000));
+        assert_eq!(interval_ms("1d"), Some(86_400_000));
+        assert_eq!(interval_ms("x"), None);
+        assert_eq!(interval_ms(""), None);
+    }
+
+    #[test]
+    fn still_open_bar_is_dropped() {
+        let h = 3_600_000;
+        let bars = vec![bar(0), bar(h), bar(2 * h)];
+        // at 2h+30m the bar opened at 2h is still open
+        let kept = closed_only(bars, 2 * h + h / 2, h);
+        assert_eq!(kept.iter().map(|b| b.timestamp).collect::<Vec<_>>(), vec![0, h]);
+    }
+
+    #[tokio::test]
+    async fn merge_fills_gap_and_push_skips_duplicates() {
+        let h = 3_600_000;
+        let c = BarCache::new();
+        c.set("BNB-USDT".into(), vec![bar(0), bar(h)]).await;
+        // REST returns overlapping + missing bars, out of order
+        let added = c.merge_newer("BNB-USDT".into(), vec![bar(3 * h), bar(h), bar(2 * h)]).await;
+        assert_eq!(added, 2);
+        c.push_closed_bar("BNB-USDT".into(), bar(3 * h)).await; // duplicate WS close
+        c.push_closed_bar("BNB-USDT".into(), bar(4 * h)).await;
+        let ts: Vec<i64> = c.get("BNB-USDT", 10).await.iter().map(|b| b.timestamp).collect();
+        assert_eq!(ts, vec![0, h, 2 * h, 3 * h, 4 * h]);
+        assert_eq!(c.last_timestamp("BNB-USDT").await, Some(4 * h));
     }
 }

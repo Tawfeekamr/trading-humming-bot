@@ -31,6 +31,11 @@ pub struct CircuitBreaker {
     /// peak are suspended until review. In-memory only — never persisted — so
     /// a restart after review starts clean.
     peak_frozen: bool,
+    /// While frozen: the legitimate equity bound at the latest invariant check.
+    /// Drawdown is measured against min(peak, cap), so the 10% limit keeps
+    /// working against a peak that is NOT suspect (Dec 2026 audit D3: a frozen
+    /// peak used to switch drawdown protection off until the next restart).
+    frozen_cap: Option<f64>,
 }
 
 impl CircuitBreaker {
@@ -44,6 +49,7 @@ impl CircuitBreaker {
             halted_at_unix: None,
             last_reset_date: String::new(),
             peak_frozen: false,
+            frozen_cap: None,
         }
     }
 
@@ -78,8 +84,15 @@ impl CircuitBreaker {
             self.trip();
             return true;
         }
-        if self.peak_equity <= 0.0 || self.peak_frozen { return false; }
-        let drawdown_pct = (self.peak_equity - current_equity) / self.peak_equity * 100.0;
+        let reference = if self.peak_frozen {
+            // Suspect peak: measure against the legitimate bound instead, never
+            // against nothing. No cap known → no reference (legacy behaviour).
+            match self.frozen_cap { Some(cap) => self.peak_equity.min(cap), None => 0.0 }
+        } else {
+            self.peak_equity
+        };
+        if reference <= 0.0 { return false; }
+        let drawdown_pct = (reference - current_equity) / reference * 100.0;
         if drawdown_pct >= self.max_drawdown_pct {
             self.trip();
             true
@@ -163,16 +176,18 @@ impl CircuitBreaker {
     }
 
     /// Freeze peak updates (peak-equity invariant violation). While frozen,
-    /// `update_peak` is a no-op and `check` suspends drawdown trips against the
-    /// suspect peak — the invariant alert must never halt trading — but daily
-    /// loss protection stays fully live. In-memory only: a restart (or risk
-    /// state reset) unfreezes after review.
-    pub fn freeze_peak(&mut self) {
+    /// `update_peak` is a no-op and `check` measures drawdown against
+    /// min(peak, legit_cap) — never against the suspect peak, but never
+    /// switched off either. Daily loss protection stays fully live. In-memory
+    /// only; also unfrozen as soon as the invariant holds again.
+    pub fn freeze_peak(&mut self, legit_cap: f64) {
         self.peak_frozen = true;
+        self.frozen_cap = Some(legit_cap);
     }
 
     pub fn unfreeze_peak(&mut self) {
         self.peak_frozen = false;
+        self.frozen_cap = None;
     }
 
     pub fn is_peak_frozen(&self) -> bool {
@@ -207,7 +222,7 @@ mod tests {
     #[test]
     fn non_positive_equity_halts_even_with_frozen_peak() {
         let mut c = cb();
-        c.freeze_peak();
+        c.freeze_peak(100_000.0);
         assert!(c.check(0.0), "zero equity must trip even while the peak is frozen");
         assert!(c.is_halted());
     }
@@ -221,19 +236,21 @@ mod tests {
         assert!(!c.is_halted());
     }
 
-    /// Task 6: when the peak-equity invariant fires, peak updates freeze and
-    /// drawdown checks against the suspect peak must not trip the breaker.
-    /// Daily-loss protection (independent of the peak) stays fully live.
+    /// Task 6 + Dec 2026 audit D3: when the peak-equity invariant fires, peak
+    /// updates freeze and drawdown is measured against the legitimate bound,
+    /// not the suspect peak — but the drawdown limit is never switched off.
     #[test]
-    fn frozen_peak_stops_ratchet_and_suspends_drawdown_trips() {
+    fn frozen_peak_stops_ratchet_and_measures_drawdown_from_legit_cap() {
         let mut c = cb();
-        c.freeze_peak();
+        c.freeze_peak(80_000.0); // suspect peak 100k, legitimate max 80k
 
         c.update_peak(150_000.0);
         assert_eq!(c.peak_equity(), 100_000.0, "frozen peak must not ratchet");
 
-        assert!(!c.check(50_000.0), "no drawdown trip against a suspect peak");
-        assert!(!c.is_halted(), "an invariant violation must never halt trading");
+        assert!(!c.check(75_000.0), "6% below the legit cap: no trip (25% below the suspect peak)");
+        assert!(!c.is_halted(), "an invariant violation alone must never halt trading");
+        assert!(c.check(71_000.0), "11% below the legit cap: the drawdown limit still works");
+        c.clear_halt();
 
         assert!(c.check_daily(94_000.0), "daily loss protection unaffected by the freeze");
 
