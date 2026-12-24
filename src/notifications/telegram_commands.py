@@ -360,6 +360,8 @@ class TelegramCommandHandler:
                 _log(f"[INFO] command: /{cmd}")
                 handler = self._commands.get(cmd)
                 if not handler:
+                    unknown = f"Unknown command /{cmd}. Send /help for the list."
+                    self._dispatch(lambda u, _c: u.message.reply_text(unknown), chat_id, msg)
                     continue
 
                 self._dispatch(handler, chat_id, msg)
@@ -460,7 +462,7 @@ class TelegramCommandHandler:
             return True
         update.message.reply_text(
             "Grid commands not available in trend-only mode.\n"
-            "Use: /trend_status /trend_capital /trend_pnl /trend_close /trend_history"
+            "Use: /trend_status /trend_pnl /trend_history"
         )
         return False
 
@@ -682,6 +684,17 @@ class TelegramCommandHandler:
                 body += f"{eng:<7}" + "".join(f"{self._fmt_pnl(v):>11}" for v in per) + "\n"
             conn.close()
             total_line = "TOTAL  " + "".join(f"{self._fmt_pnl(t):>11}" for t in totals)
+            # Scout is its own $10k paper book (own journal, not trades.db), so it
+            # is shown under TOTAL and never added to it.
+            scout_block = ""
+            try:
+                from src.scout.report import scout_pnl
+                sp = scout_pnl([c for _, c in windows])
+                if sp is not None:
+                    scout_block = ("•••\n" + f"{'Scout*':<7}" + "".join(f"{self._fmt_pnl(v):>11}" for v in sp)
+                                   + "\n<i>* scout = separate $10k paper book, not in TOTAL</i>\n")
+            except Exception as se:
+                scout_block = f"•••\nScout: unavailable ({se})\n"
             update.message.reply_text(
                 "📊 <b>Consolidated P&amp;L</b> (realized)\n"
                 "•••\n"
@@ -689,6 +702,7 @@ class TelegramCommandHandler:
                 f"{body}"
                 "•••\n"
                 f"{total_line}\n"
+                f"{scout_block}"
                 "<i>from unified trades table (all engines)</i>",
                 parse_mode="HTML"
             )
@@ -847,35 +861,20 @@ class TelegramCommandHandler:
                              + (f"/{max_pos}" if max_pos else ""))
             except Exception:
                 lines.append("<b>SIGNAL</b>: unavailable")
+            try:
+                fut = _journal_summary("data/signal_journal_futures.db")
+                lines.append(f"<b>FUTURES</b> (paper) P&L: ${fut['pnl']:.2f} | Closed: {fut['closed']}")
+            except Exception:
+                lines.append("<b>FUTURES</b>: unavailable")
+            try:
+                from src.scout.report import scout_bots_line
+                lines.append(scout_bots_line())
+            except Exception:
+                lines.append("<b>SCOUT</b>: unavailable")
             lines.append("•••")
             update.message.reply_text("\n".join(lines), parse_mode="HTML")
         except Exception as e:
             update.message.reply_text(f"⚠️ Error: {e}")
-
-    def _cmd_trades(self, update, context):
-        try:
-            if not self._require_grid(update):
-                return
-            logger.info("Telegram /trades received")
-            trades = self.journal.get_trades()
-            if not trades:
-                update.message.reply_text("No trades recorded yet.")
-                return
-
-            lines = ["📜 <b>Last 5 Trades</b>", "•••"]
-            for t in trades[:5]:
-                pnl = t.get("net_pnl", 0)
-                sign = "+" if pnl >= 0 else ""
-                emoji = "✅" if pnl >= 0 else "❌"
-                ts = t.get("timestamp", "")
-                price = t.get("exit_price", 0)
-                side = t.get("side", "?")
-                lines.append(f"{emoji} {side} @ ${price:,.2f}  {sign}${pnl:.2f}  {ts[:16]}")
-
-            update.message.reply_text("\n".join(lines), parse_mode="HTML")
-        except Exception as e:
-            logger.error(f"Error in /trades: {e}")
-            update.message.reply_text(f"⚠️ Error getting trades: {e}")
 
     def _cmd_pending(self, update, context):
         try:
@@ -1597,8 +1596,7 @@ class TelegramCommandHandler:
             "📖 <b>Available Commands</b>\n"
             "•••\n"
             "<b>System:</b>\n"
-            "/status — Daily summary (all engines P&L + server)\n"
-            "/system — Full engine details + server resources\n"
+            "/status — Server health (CPU, RAM, disk, Rust engine)\n"
             f"/price — Current {display_pair} price with indicators\n"
             "/logs — Last 30 lines from today's bot log\n"
             "/errors — Recent errors and crashes\n"
@@ -1607,24 +1605,17 @@ class TelegramCommandHandler:
             "/book_check — Check the account matches what strategies hold\n"
             "/vetoes — Recent orders blocked by the safety checks\n"
             "•••\n"
+            "<b>Overview:</b>\n"
+            "/bots — Every engine's state and P&L (incl. futures, scout)\n"
+            "/pnl_all — Realised P&L today/week/month, all engines + scout\n"
+            "/trades [page] — Recent trades, all engines\n"
+            "/capital — Capital budgets per engine\n"
+            "•••\n"
             "<b>Grid:</b>\n"
             "/grid_status — Grid state, pending orders, uptime\n"
-            "/pnl — Grid P&L (today/week/month)\n"
-            f"/balance — USDT, {base_asset}, equity, grid capital\n"
-            "/capital &lt;amount&gt; — Update grid capital\n"
-            "/pause — Pause grid (cancel all orders)\n"
-            "/resume — Resume grid trading\n"
-            "/reset — Reset circuit breaker\n"
-            "/trades — Last 5 closed grid trades\n"
-            "/pending — All pending buy/sell orders\n"
-            "/fees — Fee analysis and overtrading detection\n"
-            "/clear — Clear logs and grid state\n"
             "•••\n"
             "<b>Trend:</b>\n"
-            "/trend_status — Trend engine status and positions\n"
-            "/trend_capital &lt;amount&gt; — Update trend capital\n"
-            "/trend_pnl — Trend P&L report\n"
-            "/trend_close — Force close all trend positions\n"
+            "/trend_status — Trend engine status and positions (also /trend_pnl)\n"
             "/trend_history — Recent trend trade history\n"
             "•••\n"
             "<b>Signal:</b>\n"

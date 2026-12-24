@@ -809,3 +809,81 @@ class TestLongPolling:
             assert h._poll_updates() == {}
         assert h._poll_failures == 1 and "1 in a row" in caplog.text
         assert h._poll_conn is None
+
+
+# ── Scout in overview commands + /help matches registered commands (2026-12-24) ──
+
+def _seed_scout(tmp_path, closed):
+    import sqlite3 as _sq
+    d = tmp_path / "data" / "scout"
+    d.mkdir(parents=True, exist_ok=True)
+    con = _sq.connect(d / "scout_journal.db")
+    con.execute("CREATE TABLE trades (key TEXT PRIMARY KEY, sym TEXT, status TEXT, exit_time TEXT, pnl REAL)")
+    for i, (exit_time, pnl) in enumerate(closed):
+        con.execute("INSERT INTO trades VALUES (?,?,?,?,?)", (f"k{i}", "XRPUSDT", "closed", exit_time, pnl))
+    con.execute("INSERT INTO trades VALUES ('o','ASTERUSDT','open',NULL,99.0)")   # open: never counted
+    con.commit()
+    con.close()
+    (d / "heartbeat.json").write_text(json.dumps(
+        {"last_success": "2026-12-24 08:48", "closed": len(closed), "open": 1, "realised": 166.67}))
+
+
+class TestScoutInOverview:
+    def test_pnl_all_shows_scout_outside_total(self, tmp_path, monkeypatch):
+        from datetime import datetime, timezone, timedelta
+        monkeypatch.chdir(tmp_path)
+        _seed_trades_db(tmp_path / "data" / "trades.db", [])
+        recent = (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%d %H:%M")
+        old = (datetime.now(timezone.utc) - timedelta(days=20)).strftime("%Y-%m-%d %H:%M")
+        _seed_scout(tmp_path, [(recent, 144.64), (old, 22.03)])
+        u = _mock_update()
+        _handler(tmp_path)._cmd_pnl_all(u, None)
+        text = _replied(u)
+        scout_line = next(l for l in text.splitlines() if l.startswith("Scout*"))
+        assert "144.64" in scout_line and "166.67" in scout_line      # week / month
+        total_line = next(l for l in text.splitlines() if l.startswith("TOTAL"))
+        assert "144" not in total_line and "166" not in total_line   # separate book
+
+    def test_pnl_all_without_scout_journal(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        _seed_trades_db(tmp_path / "data" / "trades.db", [])
+        u = _mock_update()
+        _handler(tmp_path)._cmd_pnl_all(u, None)
+        assert "Scout" not in _replied(u)
+
+    def test_bots_lists_futures_and_scout(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr("urllib.request.urlopen", _mock_urlopen([
+            {"name": "trend", "pair": "BNB-USDT", "state": "WAITING", "pnl": 1.0, "details": ""},
+        ]))
+        _seed_scout(tmp_path, [("2026-12-04 23:00", 144.64)])
+        u = _mock_update()
+        _handler(tmp_path)._cmd_bots(u, None)
+        text = _replied(u)
+        assert "FUTURES" in text
+        assert "SCOUT" in text and "+166.67" in text
+
+    def test_scout_pnl_accepts_iso_cutoff(self, tmp_path):
+        from src.scout.report import scout_pnl
+        _seed_scout(tmp_path, [("2026-12-04 23:00", 10.0)])
+        d = tmp_path / "data" / "scout"
+        assert scout_pnl(["2026-12-04T00:00:00", "2026-12-05", "2026-12-04"], d) == [10.0, 0.0, 10.0]
+
+
+class TestHelpMatchesRegistry:
+    def test_every_help_command_is_registered(self, tmp_path, monkeypatch):
+        import re
+        monkeypatch.chdir(tmp_path)
+        h = _handler(tmp_path)
+        u = _mock_update()
+        h._cmd_help(u, None)
+        listed = set(re.findall(r"(?:^|\s)/([a-z_]+)", _replied(u)))
+        missing = listed - set(h._commands)
+        assert not missing, f"/help advertises unregistered commands: {sorted(missing)}"
+
+    def test_overview_commands_in_help(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        u = _mock_update()
+        _handler(tmp_path)._cmd_help(u, None)
+        for cmd in ("/bots", "/pnl_all", "/trades", "/capital", "/scout"):
+            assert cmd in _replied(u)
