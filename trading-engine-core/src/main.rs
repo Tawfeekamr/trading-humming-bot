@@ -151,7 +151,7 @@ async fn async_main() -> Result<()> {
         let trend_sym_norm = symbol.replace('-', "");
         let trend_allowed = trend_cfg.enabled_pairs.is_empty()
             || trend_cfg.enabled_pairs.iter().any(|p| p.replace('-', "") == trend_sym_norm);
-        if trend_allowed {
+        if trend_allowed && trend_cfg.is_enabled() {
             let mut trend = trading_engine_core::strategy::trend::TrendStrategy::new(
                 symbol,
                 &trend_cfg,

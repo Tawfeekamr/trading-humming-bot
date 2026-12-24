@@ -67,5 +67,22 @@ class TestTelegramSend:
             raise OSError("boom")
 
         monkeypatch.setattr("urllib.request.urlopen", raising_urlopen)
+        monkeypatch.setattr("time.sleep", lambda s: None)
 
         _telegram_send("anything")  # must not propagate
+
+    def test_connection_reset_is_retried_once(self, monkeypatch):
+        """A reset connection must not lose the alert: one retry, then sent."""
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "TEST_TOKEN")
+        monkeypatch.setenv("TELEGRAM_CHAT_ID", "TEST_CHAT")
+        calls = []
+
+        def flaky_urlopen(req, timeout=None):
+            calls.append(json.loads(req.data))
+            if len(calls) == 1:
+                raise ConnectionResetError(104, "Connection reset by peer")
+
+        monkeypatch.setattr("urllib.request.urlopen", flaky_urlopen)
+        monkeypatch.setattr("time.sleep", lambda s: None)
+        _telegram_send("hello")
+        assert len(calls) == 2 and calls[1]["text"] == "hello"

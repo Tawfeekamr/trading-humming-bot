@@ -12,6 +12,10 @@ from datetime import datetime, timedelta, timezone
 
 from src.monitoring.system_monitor import get_stats
 
+# getUpdates long-poll wait (seconds). Telegram holds the request open until a
+# message arrives or this elapses.
+POLL_TIMEOUT_S = 25
+
 logger = logging.getLogger(__name__)
 
 # Direct file logging — bypasses Python logging entirely (Hummingbot overrides it)
@@ -20,7 +24,16 @@ _log_dir.mkdir(parents=True, exist_ok=True)
 _tg_log_path = _log_dir / "telegram.log"
 
 
+_TG_LOG_MAX_BYTES = 5 * 1024 * 1024   # keep telegram.log + one .1 backup
+
+
 def _log(msg: str):
+    # Size-capped: this file was never rotated and grew since May (Dec 2026 audit).
+    try:
+        if _tg_log_path.exists() and _tg_log_path.stat().st_size > _TG_LOG_MAX_BYTES:
+            os.replace(_tg_log_path, _tg_log_path.with_name(_tg_log_path.name + ".1"))
+    except OSError:
+        pass
     with open(_tg_log_path, "a") as f:
         f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}\n")
 
@@ -94,8 +107,45 @@ def _read_ml_report(path: str | os.PathLike[str] | None = None) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _signal_price(symbol: str) -> float:
-    """Best-effort live mid-price from the Rust engine; 0.0 if unavailable."""
+def _journal_summary(db_path: str, recent: int = 8) -> dict:
+    """Realised P&L, closed-trade count, wins and recent closes from a signal
+    journal. The positions JSON keeps only the LAST trade per pair (a re-open
+    overwrites it), so totals read from it undercounted; the journal keeps
+    every trade. P&L sums realised rows only (no double-counted TP slices)."""
+    import sqlite3
+    from src.signals.signal_journal import REALISED_ROWS_SQL, FINAL_ROW_SQL
+    out = {"pnl": 0.0, "closed": 0, "wins": 0, "recent": []}
+    if not os.path.exists(db_path):   # connect() would create an empty file
+        return out
+    try:
+        c = sqlite3.connect(db_path)
+        try:
+            out["pnl"] = c.execute("SELECT COALESCE(SUM(realized_pnl),0) FROM signal_trades "
+                                   f"WHERE {REALISED_ROWS_SQL}").fetchone()[0] or 0.0
+            out["closed"], out["wins"] = c.execute(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN realized_pnl > 0 THEN 1 ELSE 0 END),0) "
+                f"FROM signal_trades WHERE {FINAL_ROW_SQL}").fetchone()
+            out["recent"] = c.execute(
+                "SELECT timestamp, symbol, entry_price, exit_reason, realized_pnl, signal_confidence "
+                f"FROM signal_trades WHERE {FINAL_ROW_SQL} ORDER BY id DESC LIMIT ?", (recent,)).fetchall()
+        finally:
+            c.close()
+    except Exception as e:
+        logger.warning(f"journal summary failed for {db_path}: {e}")
+    return out
+
+
+def _signal_price(symbol: str, engine=None) -> float:
+    """Best-effort live price. With an engine, its own feed (Gate.io spot for
+    the spot engine, Gate.io perp for futures) — the Rust order book only
+    covers the few pairs it streams. Falls back to the Rust mid; 0.0 if none."""
+    if engine is not None:
+        try:
+            price = float(engine._get_current_price(None, symbol) or 0.0)
+            if price > 0:
+                return price
+        except Exception:
+            pass
     try:
         import urllib.request
         sym = symbol.replace("-", "")
@@ -123,6 +173,8 @@ class TelegramCommandHandler:
         self._chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
         self._started_at = time.time()
         self._last_update_id = 0
+        self._poll_conn = None
+        self._poll_failures = 0
         self._initialized = False
         self._init_retries = 0
 
@@ -195,6 +247,53 @@ class TelegramCommandHandler:
             logger.warning(f"Telegram GET failed: {e}")
             return {}
 
+    def _poll_updates(self) -> dict:
+        """Long-poll getUpdates over ONE kept-alive connection.
+
+        The old loop sent getUpdates with timeout=0 every second, each on a new
+        TLS connection: ~86k handshakes a day. ~200/day were reset by the peer
+        ("Connection reset by peer") and the TIME_WAIT churn sometimes ran out
+        of local ports ("Cannot assign requested address"). Long polling waits
+        up to POLL_TIMEOUT_S server-side and returns at once when a command
+        arrives, so commands stay instant with ~1 request per 25 s.
+
+        A kept-alive connection can still be dropped between polls; that is
+        retried once on a fresh connection before anything is logged, and
+        repeated failures back off instead of hammering the API.
+        """
+        params = urllib.parse.urlencode({
+            "offset": str(self._last_update_id + 1),
+            "timeout": str(POLL_TIMEOUT_S),
+            "allowed_updates": '["message"]',
+        })
+        last_err = None
+        for _ in range(2):
+            try:
+                if self._poll_conn is None:
+                    self._poll_conn = http.client.HTTPSConnection(
+                        "api.telegram.org", timeout=POLL_TIMEOUT_S + 15)
+                self._poll_conn.request("GET", f"/bot{self._token}/getUpdates?{params}")
+                data = json.loads(self._poll_conn.getresponse().read())
+                if self._poll_failures:
+                    logger.info(f"Telegram polling recovered after {self._poll_failures} failed attempt(s)")
+                self._poll_failures = 0
+                return data
+            except Exception as e:  # dropped keep-alive, reset, timeout, bad JSON
+                last_err = e
+                self._close_poll_conn()
+        self._poll_failures += 1
+        logger.warning(f"Telegram poll failed ({self._poll_failures} in a row): {last_err}")
+        time.sleep(min(60, 2 ** min(self._poll_failures, 6)))
+        return {}
+
+    def _close_poll_conn(self):
+        if self._poll_conn is not None:
+            try:
+                self._poll_conn.close()
+            except Exception:
+                pass
+        self._poll_conn = None
+
     def _tg_post(self, path, data, timeout=10):
         """HTTP POST to Telegram API via http.client."""
         try:
@@ -238,15 +337,12 @@ class TelegramCommandHandler:
                 self._init_retries = 3  # Retry after a few more ticks
             return
 
-        # Non-blocking getUpdates (timeout=0 returns immediately)
+        # Long-poll getUpdates (blocks up to POLL_TIMEOUT_S; runs on the
+        # dedicated command thread, never on a trading loop).
         try:
-            data = self._tg_get("getUpdates", params={
-                "offset": str(self._last_update_id + 1),
-                "timeout": "0",
-                "allowed_updates": '["message"]',
-            }, timeout=10)
+            data = self._poll_updates()
 
-            if not data.get("ok"):
+            if data and not data.get("ok"):
                 _log(f"[WARN] getUpdates returned: {data}")
 
             for update in data.get("result", []):
@@ -738,10 +834,17 @@ class TelegramCommandHandler:
                 except Exception:
                     pass
                 open_pos = {k: v for k, v in pos.items() if not v.get("is_closed")}
+                from src.signals.signal_journal import REALISED_ROWS_SQL
                 c = sqlite3.connect("data/signal_journal.db")
-                sig_pnl = c.execute("SELECT COALESCE(SUM(realized_pnl),0) FROM signal_trades WHERE action LIKE 'CLOSE%'").fetchone()[0]
+                # Realised rows only: summing every CLOSE row double-counted
+                # the TP1/TP2 slices already inside each final row.
+                sig_pnl = c.execute("SELECT COALESCE(SUM(realized_pnl),0) FROM signal_trades "
+                                    f"WHERE {REALISED_ROWS_SQL}").fetchone()[0]
                 c.close()
-                lines.append(f"<b>SIGNAL</b> P&L: ${sig_pnl:.2f} | Open: {len(open_pos)}/5")
+                eng = getattr(self.strategy, '_signal_engine', None)
+                max_pos = getattr(getattr(eng, '_position_mgr', None), '_max_positions', None)
+                lines.append(f"<b>SIGNAL</b> P&L: ${sig_pnl:.2f} | Open: {len(open_pos)}"
+                             + (f"/{max_pos}" if max_pos else ""))
             except Exception:
                 lines.append("<b>SIGNAL</b>: unavailable")
             lines.append("•••")
@@ -1557,8 +1660,9 @@ class TelegramCommandHandler:
             except Exception:
                 pass
             open_pos = {k: v for k, v in pos.items() if not v.get("is_closed")}
-            realized_total = sum((p.get("realized_pnl") or 0) for p in pos.values())
-            n_closed = sum(1 for p in pos.values() if p.get("is_closed"))
+            summary = _journal_summary("data/signal_journal.db")
+            realized_total, n_closed = summary["pnl"], summary["closed"]
+            engine = getattr(self.strategy, '_signal_engine', None)
 
             lines = ["📡 <b>SIGNAL ENGINE</b>", "•••"]
             lines.append(f"Open: {len(open_pos)} | Closed: {n_closed} | Realized P&L: ${realized_total:+.2f}")
@@ -1574,21 +1678,25 @@ class TelegramCommandHandler:
                     realized = p.get("realized_pnl") or 0
                     entry_ts = p.get("entry_timestamp") or 0
                     hold = _fmt_duration(time.time() - entry_ts) if entry_ts else "?"
-                    now_price = _signal_price(sym)
+                    now_price = _signal_price(sym, engine)
+                    short = (p.get("side") or "long") == "short"
                     marks = []
                     for i, tp in enumerate(tps):
                         hit = p.get(f"tp{i+1}_hit") if i < 3 else None
+                        reached = bool(now_price and tp and ((now_price <= tp) if short else (now_price >= tp)))
                         if hit:
                             marks.append(f"✅{_fmt_price(tp)}")
-                        elif now_price and tp and now_price >= tp:
+                        elif reached:
                             marks.append(f"🎯{_fmt_price(tp)}")
                         else:
                             marks.append(f"⬜{_fmt_price(tp)}")
                     tp_str = " ".join(marks) if marks else "N/A"
                     now_str = ""
                     if now_price and entry:
-                        now_str = f" | Now {_fmt_price(now_price)} ({(now_price-entry)/entry*100:+.1f}%)"
-                    lines.append(f"<b>{sym}</b> [{conf}] {ch}")
+                        # % in the position's favour (a short gains when price falls)
+                        move = (now_price - entry) / entry * 100 * (-1 if short else 1)
+                        now_str = f" | Now {_fmt_price(now_price)} ({move:+.1f}%)"
+                    lines.append(f"<b>{sym}</b> {'SHORT' if short else 'LONG'} [{conf}] {ch}")
                     lines.append(f"  Entry {_fmt_price(entry)}{now_str} | SL {_fmt_price(p.get('stop_loss'))}")
                     lines.append(f"  TPs {tp_str}")
                     lines.append(f"  Held {hold} | realized ${realized:+.2f}")
@@ -1640,8 +1748,9 @@ class TelegramCommandHandler:
             except Exception:
                 pass
             open_pos = {k: v for k, v in pos.items() if not v.get("is_closed")}
-            realized_total = sum((p.get("realized_pnl") or 0) for p in pos.values())
-            n_closed = sum(1 for p in pos.values() if p.get("is_closed"))
+            summary = _journal_summary("data/signal_journal_futures.db")
+            realized_total, n_closed = summary["pnl"], summary["closed"]
+            engine = getattr(self.strategy, '_futures_engine', None)
 
             lines = ["📈 <b>FUTURES ENGINE</b>", "•••"]
             lines.append(f"Open: {len(open_pos)} | Closed: {n_closed} | Realized P&L: ${realized_total:+.2f}")
@@ -1657,21 +1766,25 @@ class TelegramCommandHandler:
                     realized = p.get("realized_pnl") or 0
                     entry_ts = p.get("entry_timestamp") or 0
                     hold = _fmt_duration(time.time() - entry_ts) if entry_ts else "?"
-                    now_price = _signal_price(sym)
+                    now_price = _signal_price(sym, engine)
+                    short = (p.get("side") or "long") == "short"
                     marks = []
                     for i, tp in enumerate(tps):
                         hit = p.get(f"tp{i+1}_hit") if i < 3 else None
+                        reached = bool(now_price and tp and ((now_price <= tp) if short else (now_price >= tp)))
                         if hit:
                             marks.append(f"✅{_fmt_price(tp)}")
-                        elif now_price and tp and now_price >= tp:
+                        elif reached:
                             marks.append(f"🎯{_fmt_price(tp)}")
                         else:
                             marks.append(f"⬜{_fmt_price(tp)}")
                     tp_str = " ".join(marks) if marks else "N/A"
                     now_str = ""
                     if now_price and entry:
-                        now_str = f" | Now {_fmt_price(now_price)} ({(now_price-entry)/entry*100:+.1f}%)"
-                    lines.append(f"<b>{sym}</b> [{conf}] {ch}")
+                        # % in the position's favour (a short gains when price falls)
+                        move = (now_price - entry) / entry * 100 * (-1 if short else 1)
+                        now_str = f" | Now {_fmt_price(now_price)} ({move:+.1f}%)"
+                    lines.append(f"<b>{sym}</b> {'SHORT' if short else 'LONG'} [{conf}] {ch}")
                     lines.append(f"  Entry {_fmt_price(entry)}{now_str} | SL {_fmt_price(p.get('stop_loss'))}")
                     lines.append(f"  TPs {tp_str}")
                     lines.append(f"  Held {hold} | realized ${realized:+.2f}")
@@ -1689,28 +1802,19 @@ class TelegramCommandHandler:
                     pos = json.load(f)
             except Exception:
                 pass
-            closed = [p for p in pos.values() if p.get("is_closed")]
-            realized_total = sum((p.get("realized_pnl") or 0) for p in closed)
-            wins = [p for p in closed if (p.get("realized_pnl") or 0) > 0]
-            win_rate = (len(wins) / len(closed) * 100) if closed else 0.0
+            summary = _journal_summary("data/signal_journal_futures.db")
+            n, wins = summary["closed"], summary["wins"]
+            win_rate = (wins / n * 100) if n else 0.0
 
-            lines = ["📊 <b>FUTURES P&L</b>", "•••"]
-            lines.append(f"Closed trades: {len(closed)}")
-            lines.append(f"Realized P&L: ${realized_total:+.2f}")
-            lines.append(f"Win rate: {win_rate:.0f}% ({len(wins)}/{len(closed)})")
-            if closed:
+            lines = ["📊 <b>FUTURES P&L</b> (net of fees)", "•••"]
+            lines.append(f"Closed trades: {n}")
+            lines.append(f"Realized P&L: ${summary['pnl']:+.2f}")
+            lines.append(f"Win rate: {win_rate:.0f}% ({wins}/{n})")
+            if summary["recent"]:
                 lines.append("•••")
                 lines.append("📋 <b>Recent (last 8):</b>")
-                recent = sorted(
-                    closed,
-                    key=lambda p: p.get("exit_timestamp") or p.get("entry_timestamp") or 0,
-                    reverse=True,
-                )[:8]
-                for p in recent:
-                    sym = p.get("symbol") or "?"
-                    pnl = p.get("realized_pnl") or 0
-                    reason = (p.get("exit_reason") or "")[:18]
-                    lines.append(f"  {sym}: ${pnl:+.2f} ({reason})")
+                for ts, sym, _entry, reason, pnl, _conf in summary["recent"]:
+                    lines.append(f"  {sym}: ${(pnl or 0):+.2f} ({(reason or '')[:18]})")
             update.message.reply_text("\n".join(lines), parse_mode="HTML")
         except Exception as e:
             update.message.reply_text(f"⚠️ Error: {e}")
@@ -1723,21 +1827,32 @@ class TelegramCommandHandler:
         except Exception as e:
             update.message.reply_text(f"⚠️ Error: {e}")
 
+    def _signal_engines(self):
+        """(label, engine) for the spot and futures signal engines that exist."""
+        return [(label, eng) for label, eng in (
+            ("spot", getattr(self.strategy, '_signal_engine', None)),
+            ("futures", getattr(self.strategy, '_futures_engine', None)),
+        ) if eng is not None]
+
     def _cmd_signal_pause(self, update, context):
-        engine = getattr(self.strategy, '_signal_engine', None)
-        if engine is None:
+        engines = self._signal_engines()
+        if not engines:
             update.message.reply_text("Signal engine not configured.")
             return
-        engine.pause()
-        update.message.reply_text("⏸ Signal engine paused.")
+        for _, eng in engines:
+            eng.pause()
+        update.message.reply_text(
+            f"⏸ Signal engines paused ({', '.join(l for l, _ in engines)}): new signals are "
+            f"skipped; open positions keep their stop-loss and take-profits.")
 
     def _cmd_signal_resume(self, update, context):
-        engine = getattr(self.strategy, '_signal_engine', None)
-        if engine is None:
+        engines = self._signal_engines()
+        if not engines:
             update.message.reply_text("Signal engine not configured.")
             return
-        engine.resume()
-        update.message.reply_text("▶️ Signal engine resumed.")
+        for _, eng in engines:
+            eng.resume()
+        update.message.reply_text(f"▶️ Signal engines resumed ({', '.join(l for l, _ in engines)}).")
 
     def _cmd_signal_close(self, update, context=None):
         engine = getattr(self.strategy, '_signal_engine', None)
@@ -1752,9 +1867,10 @@ class TelegramCommandHandler:
         pair = parts[1].upper().replace("/", "-")
         if not pair.endswith("-USDT"):
             pair = f"{pair}-USDT"
-        result = engine.manual_close(pair)
-        if result:
-            update.message.reply_text(f"Closed signal position: {pair}")
+        # Spot first, then futures: the same pair can be open in either book.
+        closed = [label for label, eng in self._signal_engines() if eng.manual_close(pair)]
+        if closed:
+            update.message.reply_text(f"Closed signal position: {pair} ({', '.join(closed)})")
         else:
             update.message.reply_text(f"No open signal position for {pair}")
 
@@ -1815,24 +1931,16 @@ class TelegramCommandHandler:
                     pos = json.load(f)
             except Exception:
                 pass
-            closed = [p for p in pos.values() if p.get("is_closed")]
-            closed.sort(key=lambda p: (p.get("entry_timestamp") or 0), reverse=True)
-            closed = closed[:10]
+            closed = _journal_summary("data/signal_journal.db", recent=10)["recent"]
             if not closed:
                 update.message.reply_text("📨 No closed signal trades yet.")
                 return
             lines = ["📨 <b>Signal History (last 10 closed)</b>", "•••"]
-            for p in closed:
-                sym = p.get("symbol", "?")
-                entry = p.get("entry_price") or 0
-                conf = p.get("signal_confidence", "?")
-                rpnl = p.get("realized_pnl") or 0
-                reason = p.get("exit_reason") or "?"
-                entry_ts = p.get("entry_timestamp") or 0
-                when = datetime.fromtimestamp(entry_ts, tz=timezone.utc).strftime("%m-%d %H:%M") if entry_ts else "?"
+            for ts, sym, entry, reason, rpnl, conf in closed:
+                rpnl = rpnl or 0
                 sign = "+" if rpnl >= 0 else ""
-                lines.append(f"<b>{sym}</b> [{conf}] {_fmt_price(entry)} → {reason} · {sign}${rpnl:.2f}")
-                lines.append(f"  opened {when} UTC")
+                lines.append(f"<b>{sym}</b> [{conf or '?'}] {_fmt_price(entry or 0)} → {reason or '?'} · {sign}${rpnl:.2f}")
+                lines.append(f"  closed {(ts or '?')[5:16].replace('T', ' ')} UTC")
             update.message.reply_text("\n".join(lines), parse_mode="HTML")
         except Exception as e:
             update.message.reply_text(f"⚠️ Error: {e}")

@@ -112,12 +112,15 @@ resource "aws_instance" "bot_server" {
   }
 
   # IMDSv2 only (session tokens required) — blocks SSRF-style credential theft
-  # via the v1 metadata endpoint. Hop limit 2 so containers can still use the
-  # instance role if ever needed.
+  # via the v1 metadata endpoint.
   metadata_options {
     http_endpoint               = "enabled"
     http_tokens                 = "required"
-    http_put_response_hop_limit = 2
+    # 1 = only the host can reach the instance role (IMDS). At 2, any container
+    # (they run as root and parse untrusted Telegram text) could read every SSM
+    # parameter via the role. No container uses AWS credentials; the host's
+    # deploy script does, and hop 1 serves the host (Dec 2026 audit).
+    http_put_response_hop_limit = 1
   }
 
   root_block_device {
@@ -128,6 +131,17 @@ resource "aws_instance" "bot_server" {
     # snapshot -> encrypted copy (or enable EBS encryption-by-default) instead
     # of applying this blindly.
     encrypted = true
+  }
+
+  # Never replace the live server by accident: the AMI lookup above resolves to
+  # a newer image over time, and the live root volume is unencrypted — either
+  # one alone "forces replacement", which would destroy the instance and its
+  # disk (data/: trades.db, journals, positions; no backups). Changing either
+  # is a deliberate migration (snapshot first), not an apply side effect.
+  # user_data only runs at first boot, but AWS can only change it on a STOPPED
+  # instance, so editing it here would stop/start the live bot on apply.
+  lifecycle {
+    ignore_changes = [ami, root_block_device, user_data]
   }
 
   # Bootstrap: Docker + Session Manager agent (pre-installed on AL2023)

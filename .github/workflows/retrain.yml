@@ -48,17 +48,24 @@ jobs:
           set -euo pipefail
           TRAIN_END=$(date -u -d "${HOLDOUT_DAYS} days ago" +%F)
           mkdir -p candidates
+          FAILED=""
           for PAIR in ETHUSDT BNBUSDT DOGEUSDT XRPUSDT; do
             SLUG="${PAIR%USDT}-USDT"
             echo "::group::${PAIR}"
-            python -m src.ml.train_regime --pair "$PAIR" --train-end "$TRAIN_END" \
-              --output "candidates/regime_${SLUG}_clean.pkl"
-            python scripts/retrain_regime_gate.py --pair "$PAIR" \
-              --candidate "candidates/regime_${SLUG}_clean.pkl" \
-              --current "models/regime_${SLUG}_clean.pkl" \
-              --holdout-days "$HOLDOUT_DAYS"
+            # One pair failing must not skip the others (set -e used to abort
+            # the whole loop) — Dec 2026 audit. Failures still fail the job below.
+            if ! { python -m src.ml.train_regime --pair "$PAIR" --train-end "$TRAIN_END" \
+                     --output "candidates/regime_${SLUG}_clean.pkl" \
+                   && python scripts/retrain_regime_gate.py --pair "$PAIR" \
+                     --candidate "candidates/regime_${SLUG}_clean.pkl" \
+                     --current "models/regime_${SLUG}_clean.pkl" \
+                     --holdout-days "$HOLDOUT_DAYS"; }; then
+              echo "::error::retrain failed for $PAIR"
+              FAILED="$FAILED $PAIR"
+            fi
             echo "::endgroup::"
           done
+          echo "FAILED_PAIRS=$FAILED" >> "$GITHUB_ENV"
 
       - name: Commit promoted models (triggers the normal test-and-deploy pipeline)
         run: |
@@ -78,3 +85,9 @@ jobs:
           fi
         env:
           GH_TOKEN: ${{ github.token }}
+
+      - name: Fail the run if any pair could not be retrained
+        if: env.FAILED_PAIRS != ''
+        run: |
+          echo "::error::retrain failed for:${FAILED_PAIRS} (other pairs were still evaluated)"
+          exit 1

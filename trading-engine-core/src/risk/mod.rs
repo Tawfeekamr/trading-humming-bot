@@ -68,9 +68,14 @@ impl RiskManager {
         let bound = self.legit_bound(initial_capital, realized_pnl, unrealised_pnl);
         let peak = self.circuit_breaker.peak_equity();
         if peak > bound {
-            self.circuit_breaker.freeze_peak();
+            self.circuit_breaker.freeze_peak(bound);
             Some((peak, bound))
         } else {
+            // The invariant holds again (legitimate equity caught up with the
+            // peak): resume normal peak tracking (Dec 2026 audit D3).
+            if self.circuit_breaker.is_peak_frozen() {
+                self.circuit_breaker.unfreeze_peak();
+            }
             None
         }
     }

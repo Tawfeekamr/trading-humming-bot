@@ -139,3 +139,72 @@ def test_main_wires_signal_engine_into_telegram_handler():
         "run_signal_listener.main() must call handler.attach_signal_engines(...) "
         "or all signal control commands stay dead ('Signal engine not configured.')"
     )
+
+
+# ── Combined spot+futures alert (Dec 2026) ─────────────────────────────────
+# Each channel message is judged by both engines. They used to send one alert
+# each, so every signal looked like a double rejection. dispatch_cycle now
+# holds both engines' alerts and sends ONE merged Telegram message.
+
+from src.signals.signal_engine import combine_alerts  # noqa: E402
+
+_DETAIL = "Entry: 0.119-0.12 | SL: 0.105\nTPs: 0.124, 0.129\nScore: 8/10 (high) | Channel: ch"
+
+
+class _AlertingEngine(_RecordingEngine):
+    """Raises a fixed alert per processed message, through the batch API."""
+
+    def __init__(self, name, own_listener, alert, sent, listener=None, detail=_DETAIL):
+        super().__init__(name, own_listener, listener)
+        self._alert, self._detail = alert, detail
+        self._batch = None
+        self._telegram_send = sent.append
+
+    def begin_alert_batch(self):
+        self._batch = []
+
+    def end_alert_batch(self):
+        alerts, self._batch = self._batch or [], None
+        return alerts, self._detail
+
+    def process_one(self, msg, connector):
+        super().process_one(msg, connector)
+        if self._alert:
+            self._batch.append(self._alert)
+
+
+def test_dispatch_cycle_sends_one_combined_alert_for_both_engines():
+    sent = []
+    listener = _FakeListener({"text": "XLM/USDT signal"})
+    spot = _AlertingEngine("spot", True, "🟡 Signal skipped (above entry zone): XLM-USDT\n" + _DETAIL,
+                           sent, listener)
+    futures = _AlertingEngine("futures", False,
+                              "🚫 Signal rejected: XLM-USDT — R:R 0.67 (vs TP3) < min 1.0\n" + _DETAIL, sent)
+    rsl.dispatch_cycle(spot, futures, object())
+    assert len(sent) == 1, sent
+    text = sent[0]
+    assert "[Spot] 🟡 Signal skipped (above entry zone): XLM-USDT" in text
+    assert "[Futures] 🚫 Signal rejected: XLM-USDT — R:R 0.67" in text
+    assert text.count("Entry: ") == 1 and text.endswith(_DETAIL)
+
+
+def test_dispatch_cycle_no_alert_when_neither_engine_alerts():
+    sent = []
+    spot = _AlertingEngine("spot", True, None, sent, _FakeListener({"text": "gm"}))
+    futures = _AlertingEngine("futures", False, None, sent)
+    rsl.dispatch_cycle(spot, futures, object())
+    assert sent == []
+
+
+def test_dispatch_cycle_single_engine_has_no_label():
+    sent = []
+    spot = _AlertingEngine("spot", True, "🚫 Signal rejected: X — reason\n" + _DETAIL, sent,
+                           _FakeListener({"text": "x"}))
+    rsl.dispatch_cycle(spot, None, object())
+    assert sent == ["🚫 Signal rejected: X — reason\n" + _DETAIL]
+
+
+def test_combine_alerts_keeps_detail_when_no_shared_detail():
+    # e.g. a CLOSE alert: no written-signal detail captured → alert kept whole.
+    text = combine_alerts([("Spot", ["closed X\n" + _DETAIL], None), ("Futures", [], None)])
+    assert text == "[Spot] closed X\n" + _DETAIL

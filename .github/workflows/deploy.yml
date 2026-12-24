@@ -9,7 +9,8 @@ name: Deploy Bot
 #
 # Manual redeploy of an earlier build: Actions → Deploy Bot → Run workflow,
 # image_tag = the full 40-char commit sha (tests/builds are skipped; that sha's
-# images must already exist in GHCR).
+# images must already exist in GHCR, and the sha must have an earlier successful
+# run of this workflow, i.e. it passed tests).
 
 on:
   push:
@@ -156,6 +157,9 @@ jobs:
     needs: [test, build-rust, build-signal]
     if: ${{ !cancelled() && !failure() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read   # the manual-redeploy check lists this workflow's runs
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
     env:
@@ -173,6 +177,20 @@ jobs:
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Deploying $TAG"
+
+      - name: Manual redeploy must target a build that passed tests
+        # image_tag skips the test job, but :<sha> images are pushed by the
+        # build jobs even when that commit's tests FAILED. Only allow a sha that
+        # already has a successful run of this workflow (tests + healthy deploy).
+        if: ${{ inputs.image_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          OK=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/deploy.yml/runs?head_sha=${INPUT_IMAGE_TAG}&status=success&per_page=1" --jq '.total_count')
+          if [ "${OK:-0}" -lt 1 ]; then
+            echo "::error::$INPUT_IMAGE_TAG has no successful Deploy Bot run (tests never passed for it) — refusing to redeploy"
+            exit 1
+          fi
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1

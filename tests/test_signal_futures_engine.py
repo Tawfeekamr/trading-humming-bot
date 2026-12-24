@@ -218,9 +218,10 @@ def test_manual_close_uses_current_price_and_places_exchange_sell(monkeypatch, t
     assert close_calls == [("ETH-USDT", 3500.0, "manual")]
 
 
-def test_manual_close_skips_when_no_current_price(monkeypatch, tmp_path):
-    """If no current price is available, manual_close must NOT mutate the tracker
-    (can't compute PnL) and must NOT place an exchange sell."""
+def test_manual_close_without_price_books_at_entry_and_places_no_order(monkeypatch, tmp_path):
+    """No current price (delisted/unknown pair): never place an exchange order,
+    but book the position at entry so a zombie can be freed by hand
+    (Dec 2026 audit; it used to refuse, leaving the slot taken forever)."""
     monkeypatch.setattr(SignalEngine, "_refresh_available_pairs", lambda self: None)
     eng = SignalEngine(config={"enabled": True, "audit_mode": False},
                        btc_regime_fn=lambda: ("RANGING", 0.0, 0.0))
@@ -232,8 +233,10 @@ def test_manual_close_skips_when_no_current_price(monkeypatch, tmp_path):
     eng._execute_close = lambda *a, **k: sell_calls.append(a) or True
     eng._position_mgr.close_position = lambda *a, **k: close_calls.append(a) or 0.0
 
-    assert eng.manual_close("ETH-USDT") is None
-    assert sell_calls == [] and close_calls == []
+    eng._record_close = lambda *a, **k: None
+    assert eng.manual_close("ETH-USDT") == "manual"
+    assert sell_calls == []
+    assert close_calls == [("ETH-USDT", 3000.0, "manual_no_price")]
 
 
 def _futures_manage_engine(monkeypatch, tmp_path, price, side="long",

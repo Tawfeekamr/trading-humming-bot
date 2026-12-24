@@ -2,7 +2,7 @@ use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Instant, Duration};
-use tracing::{debug, info, warn, error};
+use tracing::{info, warn, error};
 use tokio::sync::mpsc;
 
 use crate::config::AppConfig;
@@ -116,6 +116,10 @@ pub struct Engine {
     /// Whether the peak-equity invariant has logged its healthy first pass —
     /// one positive confirmation per boot, then silence.
     invariant_first_pass_logged: bool,
+    /// Last mid seen per base asset (fallback valuation, see feed_breaker).
+    last_mids: HashMap<String, f64>,
+    /// Rate limit for the "no price for held asset" warning.
+    last_unpriced_warn: Option<Instant>,
     /// client_order_id (owner-tagged) → (symbol, exchange order_id) for orders
     /// this engine has placed, so strategies can cancel their own resting orders
     /// (e.g. swing's resting TP1 / hard stop) via `pending_cancels`.
@@ -185,6 +189,8 @@ impl Engine {
             capital,
             last_risk_save: None,
             invariant_first_pass_logged: false,
+            last_mids: HashMap::new(),
+            last_unpriced_warn: None,
             placed_orders: HashMap::new(),
             api_commands: None,
             pre_trade_limits: PreTradeLimits::default(),
@@ -236,13 +242,18 @@ impl Engine {
                 .map(|_| "\u{2713}".to_string())
                 .unwrap_or_else(|| "\u{2717}".into()),
         );
-        self.telegram.send(
+        // Telegram being down at boot must not stop the engine: with `?` the
+        // process exited and Docker restarted it in a loop, reseeding the paper
+        // book and rebasing the breaker each time (Dec 2026 audit D9).
+        if let Err(e) = self.telegram.send(
             &self.telegram.format_startup_message(
                 if md_testnet { "testnet" } else { "production" },
                 &self.config.pairs.iter().filter(|(_, pc)| pc.enabled).map(|(s, _)| s.clone()).collect::<Vec<_>>().join(", "),
                 &engines,
             )
-        ).await?;
+        ).await {
+            warn!("Startup Telegram message failed (continuing): {}", e);
+        }
 
         // Initialize strategies
         let mut all_orders = Vec::new();
@@ -272,12 +283,21 @@ impl Engine {
                 let symbol = pair.replace("-", "");
                 match self.connector.get_klines(&symbol, &self.config.timeframe, 100).await {
                     Ok(bars) => {
+                        // Drop the still-open last bar (partial OHLC).
+                        let bars = match crate::bar_cache::interval_ms(&self.config.timeframe) {
+                            Some(iv) => crate::bar_cache::closed_only(bars, chrono::Utc::now().timestamp_millis(), iv),
+                            None => bars,
+                        };
                         let count = bars.len();
                         self.bar_buffers.set(pair.clone(), bars).await;
                         info!("Preloaded {} historical bars for {}", count, pair);
                     }
                     Err(e) => warn!("Failed to preload bars for {}: {}", pair, e),
                 }
+            } else {
+                // Bars cached on disk end where the previous run stopped:
+                // fill the downtime gap before replaying them.
+                self.backfill_bar_gap(pair, None).await;
             }
         }
 
@@ -311,13 +331,17 @@ impl Engine {
         // Paper-mode boot reconciliation runs FIRST so boot equity (and the
         // rebased breaker baseline) accounts for reconstructed positions' cost.
         if self.config.exchange.testnet {
+            let mut signal_claims: HashMap<String, f64> = HashMap::new();
             if let Some(signal_engine) = &self.signal {
                 let positions = {
                     let mut mgr = signal_engine.position_mgr().await;
                     mgr.reload_state();
                     mgr.get_open_positions().into_iter().cloned().collect::<Vec<_>>()
                 };
-                Self::reconcile_signal_positions(self.connector.as_ref(), &positions).await;
+                let streamed: Vec<String> = self.config.pairs.iter()
+                    .filter(|(_, pc)| pc.enabled).map(|(p, _)| p.clone()).collect();
+                let positions = Self::streamed_signal_positions(&positions, &streamed);
+                signal_claims = Self::reconcile_signal_positions(self.connector.as_ref(), &positions).await;
             }
             // Strategy-held longs (trend saves its position to disk; the paper
             // book does not survive the restart). Without this the first exit
@@ -325,10 +349,17 @@ impl Engine {
             let held: Vec<(String, f64, f64)> = self.strategies.iter()
                 .filter_map(|s| s.persisted_long().map(|(q, e)| (s.trading_pair().to_string(), q, e)))
                 .collect();
-            Self::reconcile_strategy_longs(self.connector.as_ref(), &held).await;
+            Self::reconcile_strategy_longs(self.connector.as_ref(), &held, &signal_claims).await;
         }
         let boot_balances = self.connector.get_balances().await.unwrap_or_default();
-        let boot_equity = Self::portfolio_equity_mtm(&boot_balances, &self.order_books);
+        // No order book has arrived yet at boot: value held coins (the re-funded
+        // positions) at their cost basis, not 0 — otherwise the start-of-day
+        // baseline was understated by their cost (Dec 2026 audit D4).
+        let (boot_equity, boot_unpriced) =
+            Self::portfolio_equity_valued(&boot_balances, &self.order_books, &self.fallback_prices());
+        if !boot_unpriced.is_empty() {
+            warn!("Boot equity excludes held {:?}: no price or cost basis yet", boot_unpriced);
+        }
         let continuity = if self.config.exchange.testnet {
             crate::risk::BookContinuity::Reseeded
         } else {
@@ -432,6 +463,9 @@ impl Engine {
                             if is_closed {
                                 let pair_key = self.find_pair_for_symbol(&symbol)
                                     .unwrap_or(symbol);
+                                // A WS reset across a bar close skips bars; fill
+                                // the gap from REST before appending this one.
+                                self.backfill_bar_gap(&pair_key, Some(bar.timestamp)).await;
                                 self.bar_buffers.push_closed_bar(pair_key, bar).await;
                                 self.save_bar_buffers().await;
                             }
@@ -843,6 +877,57 @@ impl Engine {
         equity
     }
 
+    /// Mark-to-market equity with a fallback price per held asset: the order
+    /// book mid when there is one, else `fallback[asset]` (last known mid, or
+    /// the paper cost basis). Returns (equity, held assets with no price at
+    /// all). Used so one coin without a book (e.g. a re-funded position before
+    /// its first tick) no longer blinds the breaker and capital accounting
+    /// (Dec 2026 audit D1/D4): it is valued at its last known price/cost.
+    pub fn portfolio_equity_valued(
+        balances: &HashMap<String, f64>,
+        order_books: &HashMap<String, OrderBook>,
+        fallback: &HashMap<String, f64>,
+    ) -> (f64, Vec<String>) {
+        let mut equity = balances.get("USDT").copied().unwrap_or(0.0);
+        let mut unpriced = Vec::new();
+        let mut assets: Vec<(&String, &f64)> = balances.iter().collect();
+        assets.sort_by(|a, b| a.0.cmp(b.0));
+        for (asset, qty) in assets {
+            if asset == "USDT" || qty.abs() <= 1e-12 {
+                continue;
+            }
+            let mid = order_books.iter()
+                .filter(|(k, _)| pre_trade::base_asset(k) == *asset)
+                .find_map(|(_, ob)| ob.mid_price());
+            match mid.or_else(|| fallback.get(asset).copied().filter(|p| *p > 0.0)) {
+                Some(price) => equity += qty * price,
+                None => unpriced.push(asset.clone()),
+            }
+        }
+        (equity, unpriced)
+    }
+
+    /// Fallback prices for held assets without a live book: the last mid seen
+    /// for the asset, else its paper cost basis (entry cost of re-funded
+    /// positions).
+    fn fallback_prices(&self) -> HashMap<String, f64> {
+        let mut out: HashMap<String, f64> = self.connector.paper_cost_basis()
+            .map(|b| b.into_iter().map(|(a, (_, p))| (a, p)).collect())
+            .unwrap_or_default();
+        for (asset, mid) in &self.last_mids {
+            out.insert(asset.clone(), *mid);
+        }
+        out
+    }
+
+    /// Signal positions the paper book may fund at boot: only coins this
+    /// engine streams. Others are simulated by the Python listener; funding
+    /// them put a coin with no order book into the Rust book, which blinded
+    /// the breaker and capital accounting forever (Dec 2026 audit D1).
+    pub fn streamed_signal_positions(positions: &[SignalPosition], streamed: &[String]) -> Vec<SignalPosition> {
+        positions.iter().filter(|p| streamed.iter().any(|s| s == &p.symbol)).cloned().collect()
+    }
+
     /// Boot reconciliation for a reseeded paper book (root cause C, Oct 2026):
     /// signal_positions.json persists across restarts but paper balances do
     /// not — a restart wiped the base a spot signal long had bought while its
@@ -853,7 +938,9 @@ impl Engine {
     /// shorts (not backed by base inventory), closed positions, and any
     /// position whose cost exceeds available cash (funding it would mint
     /// value; the naked-sell clamp still bounds its exits).
-    pub async fn reconcile_signal_positions(connector: &dyn Connector, positions: &[SignalPosition]) {
+    pub async fn reconcile_signal_positions(connector: &dyn Connector, positions: &[SignalPosition]) -> HashMap<String, f64> {
+        // Base funded per coin, so trend's pass does not count these coins as its own.
+        let mut funded_by_signals: HashMap<String, f64> = HashMap::new();
         for pos in positions {
             if pos.is_closed || pos.side != "long" {
                 continue;
@@ -864,6 +951,7 @@ impl Engine {
             }
             match connector.fund_reconstructed_position(&pos.symbol, remaining, pos.entry_price, 0.0).await {
                 Ok(funded) if funded > 0.0 => {
+                    *funded_by_signals.entry(pre_trade::base_asset(&pos.symbol)).or_insert(0.0) += funded;
                     info!(
                         "Reconstructed signal position {} into reseeded paper book: +{:.8} base, -${:.2} cash (entry {:.4}, remaining of {:.8})",
                         pos.symbol, funded, funded * pos.entry_price, pos.entry_price, pos.amount
@@ -875,6 +963,7 @@ impl Engine {
                 }
             }
         }
+        funded_by_signals
     }
 
     /// Boot reconciliation for strategy-held spot longs (e.g. trend) in a
@@ -882,11 +971,17 @@ impl Engine {
     /// debit `qty × entry` cash, so equity at entry marks is unchanged. Runs
     /// after signal reconciliation; base already in the book for a coin is
     /// treated as covering the position (never mints extra coins).
-    pub async fn reconcile_strategy_longs(connector: &dyn Connector, longs: &[(String, f64, f64)]) {
-        // Base funded by THIS pass, per coin. Base already in the book before
-        // the pass (seeded or reconstructed for a signal position) is treated
-        // as covering the position — conservative: never mint extra coins.
-        let mut funded_so_far: HashMap<String, f64> = HashMap::new();
+    pub async fn reconcile_strategy_longs(
+        connector: &dyn Connector,
+        longs: &[(String, f64, f64)],
+        claimed_by_others: &HashMap<String, f64>,
+    ) {
+        // Base already claimed per coin: what signal positions were funded with
+        // this boot, plus what THIS pass funds. Those coins belong to their
+        // owners; only other base in the book (e.g. seeded) covers a strategy
+        // position. Treating a signal's coins as trend's left trend unfunded
+        // and its exit a naked sell (Dec 2026 audit D8).
+        let mut funded_so_far: HashMap<String, f64> = claimed_by_others.clone();
         for (pair, qty, entry) in longs {
             if *qty <= 1e-12 || *entry <= 0.0 {
                 continue;
@@ -918,18 +1013,27 @@ impl Engine {
                 return;
             }
         };
-        // Holdings in a coin whose price hasn't arrived yet would be valued at 0
-        // and look like a drawdown (e.g. the first ticks after boot).
-        let unpriced: Vec<&String> = balances.iter()
-            .filter(|(a, q)| a.as_str() != "USDT" && **q > 1e-12)
-            .map(|(a, _)| a)
-            .filter(|a| !self.order_books.keys().any(|k| pre_trade::base_asset(k) == **a))
-            .collect();
+        // Remember the latest mid per asset: the fallback when a book goes away.
+        for (pair, ob) in &self.order_books {
+            if let Some(mid) = ob.mid_price() {
+                self.last_mids.insert(pre_trade::base_asset(pair), mid);
+            }
+        }
+        // A held coin without a book is valued at its last mid / cost basis.
+        // Only a coin with NO known price at all would be valued at 0 and look
+        // like a drawdown; then this tick is skipped — visibly (rate-limited
+        // WARN). It used to be a silent debug log, and a signal coin the engine
+        // never streams blinded the breaker forever (Dec 2026 audit D1).
+        let (equity, unpriced) =
+            Self::portfolio_equity_valued(&balances, &self.order_books, &self.fallback_prices());
         if !unpriced.is_empty() {
-            debug!("Breaker skipped this tick: no price yet for held {:?}", unpriced);
+            let due = self.last_unpriced_warn.map_or(true, |t| t.elapsed() >= Duration::from_secs(600));
+            if due {
+                warn!("Breaker/capital skipped: no price or cost basis for held {:?}", unpriced);
+                self.last_unpriced_warn = Some(Instant::now());
+            }
             return;
         }
-        let equity = Self::portfolio_equity_mtm(&balances, &self.order_books);
         let usdt = balances.get("USDT").copied().unwrap_or(0.0);
         // Capital accounting: equity + USDT + real per-strategy deployed capital.
         self.capital.sync_equity(equity, usdt);
@@ -1363,7 +1467,7 @@ impl Engine {
     /// On-demand reconciliation for GET /api/v1/book_check (Telegram /book_check).
     async fn book_check_now(&mut self) -> serde_json::Value {
         let balances = self.connector.get_balances().await.unwrap_or_default();
-        let equity = Self::portfolio_equity_mtm(&balances, &self.order_books);
+        let (equity, _) = Self::portfolio_equity_valued(&balances, &self.order_books, &self.fallback_prices());
         let (findings, assets) = self.reconcile_findings(&balances, equity).await;
         let snap = self.capital.snapshot();
         serde_json::json!({
@@ -1438,6 +1542,34 @@ impl Engine {
     }
 
     /// Load bar buffers from disk. Returns set of pairs that were loaded.
+    /// Fill missing closed bars for `pair` from REST when the newest cached bar
+    /// is more than one interval behind `next_bar_ts` (the bar about to be
+    /// appended) or, when None, behind the last bar that has closed by now.
+    async fn backfill_bar_gap(&self, pair: &str, next_bar_ts: Option<i64>) {
+        let Some(iv) = crate::bar_cache::interval_ms(&self.config.timeframe) else { return };
+        let Some(last) = self.bar_buffers.last_timestamp(pair).await else { return };
+        let now = chrono::Utc::now().timestamp_millis();
+        let expected_next = last + iv;
+        let target = next_bar_ts.unwrap_or_else(|| now - iv); // open time of the newest closed bar
+        if target <= expected_next {
+            return; // no gap
+        }
+        let missing = ((target - expected_next) / iv + 2).clamp(2, 1000) as u16;
+        let symbol = pair.replace('-', "");
+        match self.connector.get_klines(&symbol, &self.config.timeframe, missing).await {
+            Ok(bars) => {
+                let bars: Vec<Bar> = crate::bar_cache::closed_only(bars, now, iv).into_iter()
+                    .filter(|b| next_bar_ts.map_or(true, |t| b.timestamp < t))
+                    .collect();
+                let added = self.bar_buffers.merge_newer(pair.to_string(), bars).await;
+                if added > 0 {
+                    warn!("Backfilled {} missed {} bar(s) for {} from REST", added, self.config.timeframe, pair);
+                }
+            }
+            Err(e) => warn!("Bar gap backfill failed for {}: {}", pair, e),
+        }
+    }
+
     async fn load_bar_buffers(&self) -> std::collections::HashSet<String> {
         let path = std::path::PathBuf::from("data/bar_buffers.json");
         if !path.exists() { return std::collections::HashSet::new(); }
@@ -1910,6 +2042,8 @@ mod tests {
             capital: CapitalManager::new(20.0),
             last_risk_save: None,
             invariant_first_pass_logged: false,
+            last_mids: HashMap::new(),
+            last_unpriced_warn: None,
             placed_orders: HashMap::new(),
             api_commands: None,
             pre_trade_limits: PreTradeLimits::default(),

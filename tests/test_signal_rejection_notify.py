@@ -213,13 +213,63 @@ class TestEntryTuning:
     """
 
     def test_stale_signal_skips_and_notifies_with_score(self, engine):
+        # Live price 0.15 is already above TP1 0.14 → stale, decided in code.
+        eng, sent = engine
+        sig = _valid_signal()
+        eng._get_current_price = lambda conn, pair: 0.15
+        eng._parser.parse = lambda text, live_price=None, live_pair=None: sig
+        eng._process_message({"text": "DOGE/USDT ...", "channel_name": "testchan"}, None)
+        msg = next(m for m in sent if "stale" in m.lower())
+        assert "TP1 0.14" in msg and "0.15" in msg, msg
+        assert "Score: 8/10" in msg, msg
+
+    def test_llm_stale_claim_overruled_when_price_below_tp1(self, engine):
+        # Dec 2026: the LLM called XLM stale at 0.12305 "past TP1 0.124". The
+        # code re-checks: price 0.11 is below TP1 0.14, so not stale; the
+        # normal gates decide instead (the validator here).
         eng, sent = engine
         sig = _valid_signal()
         sig.stale = True
         eng._parser.parse = lambda text, live_price=None, live_pair=None: sig
-        eng._process_message({"text": "AERO/USDT ...", "channel_name": "testchan"}, None)
-        assert any("stale" in m.lower() for m in sent), sent
-        assert any("Score: 8/10" in m for m in sent), sent
+        eng._process_message({"text": "DOGE/USDT ...", "channel_name": "testchan"}, None)
+        assert not any("stale" in m.lower() for m in sent), sent
+        assert "stale claim overruled" in sig.parse_reasoning
+        assert sent, "the normal gates must still report their own decision"
+
+
+class TestDeriveStaleness:
+    def _sig(self, action=SignalAction.OPEN_LONG, tps=(0.14, 0.16), stale=False):
+        s = _valid_signal()
+        s.action = action
+        s.take_profits = list(tps)
+        s.stale = stale
+        return s
+
+    def test_long_at_tp1_is_stale(self):
+        s = self._sig()
+        assert se_mod.derive_staleness(s, 0.14, "DOGE-USDT") is None
+        assert s.stale is True and "TP1 0.14" in s.stale_reason
+
+    def test_long_below_tp1_not_stale_even_if_llm_claims(self):
+        s = self._sig(stale=True)
+        note = se_mod.derive_staleness(s, 0.13, "DOGE-USDT")
+        assert s.stale is False and "overruled" in note
+
+    def test_short_uses_nearest_tp_below(self):
+        # Short TP1 is the HIGHEST target below entry (nearest-first).
+        s = self._sig(action=SignalAction.OPEN_SHORT, tps=(0.08, 0.09))
+        se_mod.derive_staleness(s, 0.095, "DOGE-USDT")
+        assert s.stale is False
+        se_mod.derive_staleness(s, 0.09, "DOGE-USDT")
+        assert s.stale is True and "at/below TP1 0.09" in s.stale_reason
+
+    def test_no_live_price_or_other_pair_never_stale(self):
+        s = self._sig(stale=True)
+        assert "no live price" in se_mod.derive_staleness(s, None, None)
+        assert s.stale is False
+        s.stale = True
+        se_mod.derive_staleness(s, 0.20, "XRP-USDT")  # price is for another pair
+        assert s.stale is False
 
     def test_tuned_signal_bypasses_zone_gate_and_enters(self, engine):
         # entry tuned to 0.20; live price 0.205 is ABOVE the entry — without the
@@ -312,3 +362,31 @@ class TestMessageIdDedup:
         # Keyed on (channel_id, message_id); this message has no channel_id -> 0.
         assert (0, 7777) in eng._seen_signal_ids
         assert os.path.exists(eng._seen_signal_ids_path), "seen set must persist"
+
+
+class TestPairRefreshHeadless:
+    """dispatch_cycle drives engines via manage(), never tick(); the hourly
+    pair-list refresh must still run there (Dec 2026: list was startup-only)."""
+
+    def test_manage_refreshes_when_due(self, engine):
+        eng, _ = engine
+        calls = []
+        eng._refresh_available_pairs = lambda: calls.append(1)
+        eng._manage_positions = lambda conn: None
+        eng._available_pairs = {"BTC-USDT"}
+        eng._last_pair_refresh = se_mod.time.time()
+        eng.manage(None)
+        assert calls == []                      # fresh list: no refetch
+        eng._last_pair_refresh -= 3601
+        eng.manage(None)
+        assert calls == [1]                     # an hour old: refetched
+
+    def test_empty_list_retried_after_five_minutes(self, engine):
+        eng, _ = engine
+        calls = []
+        eng._refresh_available_pairs = lambda: calls.append(1)
+        eng._manage_positions = lambda conn: None
+        eng._available_pairs = set()
+        eng._last_pair_refresh = se_mod.time.time() - 301
+        eng.manage(None)
+        assert calls == [1]

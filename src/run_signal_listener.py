@@ -13,7 +13,7 @@ import time
 import yaml
 from dotenv import load_dotenv
 
-from src.signals.signal_engine import SignalEngine
+from src.signals.signal_engine import SignalEngine, combine_alerts
 
 load_dotenv()
 
@@ -67,6 +67,18 @@ def _signal_order(side, symbol, amount, price=None):
 
     rust_url = os.environ.get("RUST_ENGINE_URL", "http://localhost:3030")
 
+    # Coins the engine doesn't stream can never fill in its paper book. Simulate
+    # them here (the Python position manager already tracks them at Gate.io
+    # prices) instead of leaving a ghost order in the engine.
+    if not _engine_streams(symbol):
+        oid = f"sim_{symbol.replace('-', '_')}_{int(time.time() * 1000)}"
+        logger.info(f"Signal {side} simulated (engine does not stream {symbol}): qty={amount} -> {oid}")
+        return oid
+    # Checked BEFORE the engine capital check: a simulated fill never uses the
+    # engine's cash, so free_capital<=0 there only caused misleading
+    # "no order ID" failures (Dec 2026 audit). The signal engine's own budget
+    # (max_capital_usdt + per-trade risk) still caps these.
+
     # CapitalManager check for BUY orders. Fails CLOSED: a buy is refused when
     # free capital is zero, the notional can't be valued, or the check itself
     # errors. It used to pass in all three cases, so buys went out even with
@@ -90,14 +102,6 @@ def _signal_order(side, symbol, amount, price=None):
         except Exception as cap_err:
             logger.warning(f"Signal BUY rejected: capital check failed for {symbol}: {cap_err}")
             return None
-
-    # Coins the engine doesn't stream can never fill in its paper book. Simulate
-    # them here (the Python position manager already tracks them at Gate.io
-    # prices) instead of leaving a ghost order in the engine.
-    if not _engine_streams(symbol):
-        oid = f"sim_{symbol.replace('-', '_')}_{int(time.time() * 1000)}"
-        logger.info(f"Signal {side} simulated (engine does not stream {symbol}): qty={amount} -> {oid}")
-        return oid
 
     url = rust_url + "/api/v1/order"
     attempts = []
@@ -205,8 +209,21 @@ def _telegram_send(message: str):
     # output) before it gets here. If Telegram still rejects the HTML (400:
     # "can't parse entities"), resend the same text as plain text rather than
     # losing the alert.
+    def _post_retry(payload):
+        # One retry on a dropped/reset connection (not on an HTTP error reply):
+        # the EC2 -> Telegram path resets a small share of new connections,
+        # and a failed send used to lose the alert.
+        try:
+            _post(payload)
+        except urllib.error.HTTPError:
+            raise
+        except Exception as e:
+            logger.warning("Telegram send failed (%s); retrying once", e)
+            time.sleep(2)
+            _post(payload)
+
     try:
-        _post({"chat_id": chat_id, "text": message, "parse_mode": "HTML"})
+        _post_retry({"chat_id": chat_id, "text": message, "parse_mode": "HTML"})
     except urllib.error.HTTPError as e:
         if e.code != 400:
             logger.error("Telegram send failed: %s", e)
@@ -230,6 +247,23 @@ def _poll_commands(handler):
         time.sleep(1)
 
 
+def _flush_alert_batches(engines):
+    """End every engine's alert batch and send the merged alert once."""
+    sections, send = [], None
+    for label, eng in engines:
+        if not hasattr(eng, "end_alert_batch"):
+            continue
+        alerts, detail = eng.end_alert_batch()
+        sections.append((label if len(engines) > 1 else "", alerts, detail))
+        send = send or getattr(eng, "_telegram_send", None)
+    text = combine_alerts(sections)
+    if text and send:
+        try:
+            send(text)  # parts were HTML-escaped by each engine's _notify
+        except Exception as e:
+            logger.error("Combined signal alert failed: %s", e)
+
+
 def dispatch_cycle(spot_engine, futures_engine, connector):
     """Run ONE dispatch cycle of the shared signal loop.
 
@@ -249,18 +283,34 @@ def dispatch_cycle(spot_engine, futures_engine, connector):
         msg = spot_engine._listener.get_message()
 
     if msg is not None:
-        try:
-            spot_engine.process_one(msg, connector)
-        except Exception as e:
-            logger.error("Spot process_one error (manage still runs): %s", e)
+        # Both engines judge the same message; hold their alerts and send ONE
+        # combined Telegram message instead of two (Dec 2026: every signal
+        # looked like a double rejection, and the two could disagree unseen).
+        engines = [("Spot", spot_engine)]
         if futures_engine is not None:
+            engines.append(("Futures", futures_engine))
+        for _, eng in engines:
+            if hasattr(eng, "begin_alert_batch"):
+                eng.begin_alert_batch()
+        try:
             try:
-                futures_engine.process_one(msg, connector)
+                spot_engine.process_one(msg, connector)
             except Exception as e:
-                logger.error("Futures process_one error (spot continues): %s", e)
+                logger.error("Spot process_one error (manage still runs): %s", e)
+            if futures_engine is not None:
+                try:
+                    futures_engine.process_one(msg, connector)
+                except Exception as e:
+                    logger.error("Futures process_one error (spot continues): %s", e)
+        finally:
+            _flush_alert_batches(engines)
 
-    # Always manage positions — even when a message was just processed.
-    spot_engine.manage(connector)
+    # Always manage positions — even when a message was just processed. A spot
+    # error must not skip futures SL/TP for the cycle (and vice versa).
+    try:
+        spot_engine.manage(connector)
+    except Exception as e:
+        logger.error("Spot manage error (futures still managed): %s", e)
     if futures_engine is not None:
         try:
             futures_engine.manage(connector)

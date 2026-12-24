@@ -449,12 +449,21 @@ def main() -> int:
     log.info("Starting regime pusher: base=%s pairs=%s interval=%ss model_dir=%s",
              base_url, pairs, interval, model_dir)
     models = load_models(pairs, model_dir)
+    session = requests.Session()
+    notify = telegram_notifier(session)
+    missing = [p for p in pairs if p not in models]
+    if missing:
+        # A rejected model leaves its pair on plain TA gating while the
+        # container still reports healthy; make that visible (Dec 2026 audit).
+        try:
+            notify(f"⚠️ Regime pusher: no usable model for {', '.join(missing)} — "
+                   f"those pairs run without ML gating. Check the pusher logs.")
+        except Exception:
+            log.exception("Missing-model alert failed")
     if not models:
         log.error("No models loaded — nothing to push. Exiting.")
         return 1
 
-    session = requests.Session()
-    notify = telegram_notifier(session)
     last_drift_check: float | None = time.time()  # first check one interval after start
     last_drift_reasons: dict[str, tuple] = {}
     log.info("Entering push loop")

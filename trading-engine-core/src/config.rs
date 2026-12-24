@@ -376,6 +376,11 @@ pub struct TrendConfig {
     /// in strategy.yaml for months with no reader (thesis §5.4.1 item 4).
     #[serde(default)]
     pub max_positions: usize,
+    /// `trend.enabled: false` builds no trend instances (open positions are
+    /// left on disk untouched). Option so a missing key, or a missing trend
+    /// block (derived Default), still means ON — see `is_enabled`.
+    #[serde(default)]
+    pub enabled: Option<bool>,
 }
 
 fn default_10k() -> f64 { 10000.0 }
@@ -504,6 +509,11 @@ impl AppConfig {
 }
 
 impl TrendConfig {
+    /// Trend runs unless the yaml says `enabled: false`.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
+
     /// Step 1 hardening: the Chandelier multiplier must be > 0. A zero/negative
     /// value would otherwise silently fall back to the hardcoded 2.0 in
     /// trend.rs and mislead the operator. Called from AppConfig::load so boot,
@@ -813,5 +823,14 @@ mod tests {
         let yaml = "pairs: []\nexchange: binance\ngrid: { levels: 1, capital_usdt: 1000 }\nrisk: { max_drawdown_pct: 10.0, daily_loss_limit_pct: 5.0, max_exposure_pct: 100.0 }\nprice_integrity:\n  enabled: true\n  stdev_k: 7.5\n";
         let cfg: AppConfig = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(cfg.price_integrity.stdev_k, 7.5);
+    }
+
+    #[test]
+    fn trend_enabled_defaults_on_and_can_be_switched_off() {
+        assert!(TrendConfig::default().is_enabled(), "missing trend block → on");
+        let on: TrendConfig = serde_yaml::from_str("ema_fast: 30").unwrap();
+        assert!(on.is_enabled(), "missing key → on");
+        let off: TrendConfig = serde_yaml::from_str("enabled: false").unwrap();
+        assert!(!off.is_enabled());
     }
 }

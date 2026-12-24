@@ -383,21 +383,38 @@ class TestFuturesCommands:
         monkeypatch.chdir(tmp_path)
         d = tmp_path / "data"
         d.mkdir(exist_ok=True)
-        (d / "signal_positions_futures.json").write_text(json.dumps({
-            "ETH-USDT": {"symbol": "ETH-USDT", "is_closed": True, "realized_pnl": 250.0,
-                         "exit_reason": "tp1", "entry_timestamp": time.time(),
-                         "exit_timestamp": time.time(), "signal_confidence": "high"},
-        }))
-        (d / "signal_positions.json").write_text(json.dumps({
-            "SOL-USDT": {"symbol": "SOL-USDT", "is_closed": True, "realized_pnl": -50.0,
-                         "exit_reason": "sl", "entry_timestamp": time.time(),
-                         "exit_timestamp": time.time(), "signal_confidence": "low"},
-        }))
+        _seed_signal_journal(d / "signal_journal_futures.db", [
+            ("ETH-USDT", "CLOSE_tp1", "tp1", 100.0),
+            ("ETH-USDT", "CLOSE_stop_loss", "stop_loss", 250.0),   # final = cumulative
+        ])
+        _seed_signal_journal(d / "signal_journal.db", [
+            ("SOL-USDT", "CLOSE_stop_loss", "stop_loss", -50.0),
+        ])
         u = _mock_update()
         _handler(tmp_path)._cmd_futures_pnl(u, None)
         text = _replied(u)
         assert "ETH" in text
         assert "SOL" not in text
+        # Dec 2026 audit: the TP1 slice is inside the final row's cumulative
+        # P&L; it must not be added again (250, not 350).
+        assert "$+250.00" in text and "Closed trades: 1" in text
+
+
+def _seed_signal_journal(path, rows):
+    """rows: (symbol, action, exit_reason, realized_pnl) in insertion order."""
+    from src.signals.signal_journal import SignalJournal
+    path.parent.mkdir(parents=True, exist_ok=True)
+    SignalJournal(db_path=path)   # creates the schema
+    import sqlite3
+    c = sqlite3.connect(path)
+    for sym, action, reason, pnl in rows:
+        c.execute("INSERT INTO signal_trades (timestamp, symbol, channel_name, action, entry_price, "
+                  "current_price, quantity, realized_pnl, exit_reason, signal_confidence, stop_loss, "
+                  "take_profits, tp1_hit, tp2_hit, tp3_hit, raw_message, parse_reasoning, is_audit) "
+                  "VALUES ('2026-12-18T00:00:00', ?, 'ch', ?, 1.0, 1.0, 1.0, ?, ?, 'high', 0.9, '[]', "
+                  "0, 0, 0, '', '', 0)", (sym, action, pnl, reason))
+    c.commit()
+    c.close()
 
 
 # ── Recent Trades display ──────────────────────────────────────────────────
@@ -720,3 +737,75 @@ class TestSafetyCommands:
         u = _mock_update()
         h._cmd_help(u, None)
         assert "/book_check" in _replied(u) and "/vetoes" in _replied(u)
+
+
+# ── Long polling (Dec 2026: ~200 'Connection reset by peer' a day) ─────────
+
+class _FakeResp:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def read(self):
+        return json.dumps(self._payload).encode()
+
+
+class _FakeConn:
+    """Stands in for http.client.HTTPSConnection; scripted per instance."""
+    created = []
+    script = []  # shared queue of outcomes: dict payload or Exception
+
+    def __init__(self, host, timeout=None):
+        self.timeout = timeout
+        self.requests = []
+        self.closed = False
+        _FakeConn.created.append(self)
+
+    def request(self, method, url):
+        self.requests.append(url)
+
+    def getresponse(self):
+        outcome = _FakeConn.script.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return _FakeResp(outcome)
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture
+def fake_conn(monkeypatch):
+    _FakeConn.created, _FakeConn.script = [], []
+    monkeypatch.setattr("src.notifications.telegram_commands.http.client.HTTPSConnection", _FakeConn)
+    monkeypatch.setattr("src.notifications.telegram_commands.time.sleep", lambda s: None)
+    return _FakeConn
+
+
+class TestLongPolling:
+    def test_long_polls_and_reuses_one_connection(self, tmp_path, fake_conn):
+        h = _handler(tmp_path)
+        fake_conn.script = [{"ok": True, "result": []}, {"ok": True, "result": []}]
+        h._poll_updates()
+        h._poll_updates()
+        assert len(fake_conn.created) == 1, "keep-alive: one connection for both polls"
+        conn = fake_conn.created[0]
+        assert all("timeout=25" in u for u in conn.requests), conn.requests
+        assert conn.timeout > 25, "socket timeout must outlast the server-side wait"
+
+    def test_reset_is_retried_on_fresh_connection_without_warning(self, tmp_path, fake_conn, caplog):
+        h = _handler(tmp_path)
+        fake_conn.script = [ConnectionResetError(104, "Connection reset by peer"),
+                            {"ok": True, "result": []}]
+        with caplog.at_level("WARNING"):
+            assert h._poll_updates() == {"ok": True, "result": []}
+        assert len(fake_conn.created) == 2 and fake_conn.created[0].closed
+        assert "poll failed" not in caplog.text
+        assert h._poll_failures == 0
+
+    def test_two_failures_warn_and_count(self, tmp_path, fake_conn, caplog):
+        h = _handler(tmp_path)
+        fake_conn.script = [OSError(99, "Cannot assign requested address")] * 2
+        with caplog.at_level("WARNING"):
+            assert h._poll_updates() == {}
+        assert h._poll_failures == 1 and "1 in a row" in caplog.text
+        assert h._poll_conn is None

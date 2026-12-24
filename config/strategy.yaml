@@ -70,7 +70,7 @@ price_integrity:
   verify_tolerance_pct: 1.0    # REST within this % of a ref = agreement
   verify_timeout_ms: 800
   recover_consecutive_ticks: 3 # in-band ticks to clear Suspect w/o REST
-  enable_gate_fallback: true
+  # (enable_gate_fallback removed Dec 2026: no code reads it.)
 
 # ── PPO Routing (shadow-only by default) ───────────────────────────
 # The Python sidecar writes validated decisions to an isolated journal.
@@ -90,7 +90,6 @@ grid:
   levels: 5                   # Claude: 5 is fine — activation logic matters more than count
   capital_usdt: 40000         # grid's slice = capital.budgets.grid (layout budget + request desire)
   min_usdt_reserve: 100       # Always keep this in reserve
-  order_refresh_time: 60      # Seconds between order refresh
   # Regime gate thresholds (tuned for current market conditions)
   adx_range_max: 25.0         # ADX below this = no strong trend (was 22, widened)
   chop_range_min: 50.0        # Choppiness above this = ranging (was 55, lowered)
@@ -101,35 +100,9 @@ grid:
   ml_danger_block_threshold: 0.55    # Block grid when ML Danger confidence >= this
   max_inventory_pct: 60              # Stop new BUYS when inventory notional >= this % of granted capital
 
-# ── Indicator Settings ────────────────────────────────────────────
-indicators:
-  bollinger:
-    period: 15  # Standard 20 — reverted from 15 (was swept on ETH only)
-    std_dev: 2.0
-
-  rsi:
-    period: 14
-    oversold: 35  # Standard 30
-    overbought: 70            # Grid pauses above this
-
-  ema:
-    period: 200               # Trend filter: only run grid above EMA200
-
-  atr:
-    period: 14
-    spacing_multiplier: 1.5   # Grid spacing = ATR × this value
-
-# ── Grid State Rules ──────────────────────────────────────────────
-rules:
-  activate_conditions:
-    - "price > ema_200"
-    - "rsi < 65"
-  pause_conditions:
-    - "price < ema_200"
-    - "rsi > 70"
-  reactivate_conditions:
-    - "rsi < 35"
-    - "price near lower_bb"
+# (Dec 2026 audit: the old `indicators:` and `rules:` sections were removed —
+# the Rust engine never read them. Grid/trend indicator settings live in
+# their own blocks and in code.)
 
 # ── Risk Management ───────────────────────────────────────────────
 # Portfolio heat math: 2 positions × 2% risk = 4% max concurrent exposure
@@ -145,7 +118,8 @@ dashboard:
 
 # ── Trend Engine ──────────────────────────────────────────────
 trend:
-  enabled: true
+  enabled: true                 # false = run no trend instances. Honoured since Dec 2026
+                                # (before that main.rs ignored this key).
   regime_gate: true             # ML regime gate: skip NEW entries when regime ∈ {Ranging, Danger}
                                 # at confidence ≥ min_regime_confidence. Entries only — open positions
                                 # keep being managed. Wired 2026-07-18 (was off; trend ignored regime
@@ -158,10 +132,8 @@ trend:
   capital: 25000                # trend's slice = capital.budgets.trend (risk-sizing reference)
   ema_fast: 30  # Was 30 — 30/40 too close, almost no crossovers; 12/40 gives proper signals
   ema_slow: 40
-  ema_trend: 200
   rsi_period: 14
   rsi_long_max: 65              # Explicit — replaces confusing rsi_max (which was 60)
-  rsi_short_min: 35
   trade_shorts: false           # DISABLED 2026-07-19: spot shorts are naked-balance fiction.
                                # Trend shorts accumulated a −68 ETH hole in the paper balance
                                # (sold ETH never bought back), inflating USDT +$120k and tripping
@@ -170,8 +142,6 @@ trend:
                                # perp_mark_source / funding_accrual below are now inert (long-only).
   perp_mark_source: gateio_usdt_perp  # (inert: no shorts) was for short-side MTM.
   funding_accrual: true         # (inert: no shorts) was for short funding accrual.
-  min_signal_score: 3
-  confirmation_ticks: 1
   risk_per_trade_pct: 1.5        # Was 2.0 — lowered after 2026-06-30 -$855 ETH long loss.
   max_position_pct: 15.0        # Was 40 — 40% let a single ETH position hit ~$8.4k and a
                                 # 10% crash gap cost -$855. 15% caps notional at ~$3.75k
@@ -179,26 +149,22 @@ trend:
   max_positions: 2              # Max concurrent trend positions across all pairs
                                 # (an entry order waiting to fill counts). Enforced
                                 # since Nov 2026; before that no code read this key.
-  exit_signal_threshold: 2      # Close position when signal score drops below this
+  # (exit_signal_threshold, min_signal_score, confirmation_ticks, ema_trend,
+  #  rsi_short_min, sl_buffer_pct, timeframe removed Dec 2026: never read.
+  #  Trend uses the global `timeframe:` above.)
+  adx_gate_threshold: 25        # entries need ADX above this (was the code default)
+  adx_exit_threshold: 20        # (was the code default)
   entry_score_threshold: 4      # Was 5 — lowered to allow entries with moderate signals
   trailing_stop_atr_mult: 2.0   # Chandelier Exit multiplier. WAS 2.5 (dead field,
                                 # never read); live trail was actually 3.0 via the
                                 # atr_trailing_mult serde default. Tightened to 2.0.
   rr_ratio: 2.0                # Legacy compatibility; hybrid exits use fixed 1R / 1.5R targets
-  sl_buffer_pct: 0.2
   # Drawdown and daily-loss limits are portfolio-wide: see `risk:` above
   # (circuit breaker). The trend-level copies were never read and are removed.
-  timeframe: "1h"
   # Hybrid exits: TP1=1R closes 33% of current quantity; TP2=1.5R closes 50%.
   # Chandelier trailing manages the remaining runner; there is no fixed TP3.
 
-# ── Fee Optimization ───────────────────────────────────────────
-fee_optimization:
-  bnb_target_usdt: 20         # Target BNB balance in USDT
-  bnb_min_usdt: 10            # Buy BNB when balance drops below this
-  bnb_max_usdt: 50            # Sell excess BNB when above this
-  use_limit_maker: true       # Use LIMIT_MAKER (post-only) for all orders
-
+# (fee_optimization removed Dec 2026: no code reads it.)
 # ── Signal Copy Engine ──────────────────────────────────────────
 signal_copy:
   enabled: true                     # Signal Copy Engine active
@@ -289,14 +255,11 @@ swing:
 # spot signal_copy block at boot so the Rust config validator still parses the
 # whole file (serde ignores unknown top-level keys; this is Python-only config).
 signals_futures:
+  # Paper sim priced off Gate.io USDT perps, isolated margin (hard-coded).
+  # exchange/testnet/margin_type/pairs/enabled_pairs were never read — removed (Dec 2026 audit).
   enabled: true
-  exchange: gate_io_paper_futures   # paper sim priced off Gate.io USDT-perp (binance testnet retired — fapi -1121)
-  testnet: false                     # paper has no testnet; field kept for compat reads
   leverage: 3
-  margin_type: isolated
   allow_shorts: true
   per_trade_risk_pct: 1.0   # % of budget risked per trade (guard reads per_trade_risk_pct, NOT risk_pct)
   max_positions: 2
   max_capital_usdt: 10000    # 10K paper budget (matches spot signal engine)
-  pairs: []
-  enabled_pairs: []
