@@ -8,7 +8,7 @@ use crate::notifications::TelegramBot;
 use chrono::Utc;
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tracing::{info, warn, error};
+use tracing::{info, warn};
 
 pub struct SignalEngine {
     config: SignalConfig,
@@ -21,18 +21,13 @@ pub struct SignalEngine {
 }
 
 impl SignalEngine {
-    pub fn new(config: &SignalConfig, telegram: Option<TelegramBot>) -> Self {
+    /// Fails (instead of panicking) when the journal can't be opened; the
+    /// caller then runs without the signal engine.
+    pub fn new(config: &SignalConfig, telegram: Option<TelegramBot>) -> anyhow::Result<Self> {
         let risk = SignalRiskGuard::new(config);
         let mut position_mgr = SignalPositionManager::new(config);
 
-        let journal = match SignalJournal::new() {
-            Ok(j) => Arc::new(j),
-            Err(e) => {
-                error!("Failed to create signal journal: {}", e);
-                // Will panic if we try to use it — but engine should be disabled
-                panic!("Signal journal creation failed");
-            }
-        };
+        let journal = Arc::new(SignalJournal::new()?);
 
         // Self-heal: mark any open position closed if the journal already closed
         // it. Clears stale-open positions left by the Rust/Python dual-write era so
@@ -41,7 +36,7 @@ impl SignalEngine {
             position_mgr.reconcile_closed(&closed);
         }
 
-        Self {
+        Ok(Self {
             enabled: config.enabled,
             manual_pause: false,
             config: config.clone(),
@@ -49,7 +44,7 @@ impl SignalEngine {
             position_mgr: Arc::new(Mutex::new(position_mgr)),
             journal,
             telegram,
-        }
+        })
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -395,7 +390,7 @@ mod tests {
 
     #[tokio::test]
     async fn manage_disabled_leaves_breached_position_open() {
-        let engine = SignalEngine::new(&config(false), None);
+        let engine = SignalEngine::new(&config(false), None).unwrap();
         let symbol = unique_symbol("NOOP");
         open_breached_position(&engine, &symbol).await;
 
@@ -412,7 +407,7 @@ mod tests {
 
     #[tokio::test]
     async fn manage_enabled_closes_breached_position() {
-        let engine = SignalEngine::new(&config(true), None);
+        let engine = SignalEngine::new(&config(true), None).unwrap();
         let symbol = unique_symbol("SL");
         open_breached_position(&engine, &symbol).await;
 

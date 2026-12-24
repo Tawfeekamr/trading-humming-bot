@@ -127,7 +127,7 @@ async fn async_main() -> Result<()> {
     // Add strategies for each enabled pair
     // One registry shared by every pair's trend instance: enforces
     // trend.max_positions across the whole fleet.
-    let trend_position_registry = std::sync::Arc::new(std::sync::Mutex::new(
+    let trend_position_registry = std::sync::Arc::new(parking_lot::Mutex::new(
         std::collections::HashSet::<String>::new(),
     ));
     for (symbol, pc) in &pair_configs {

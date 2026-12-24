@@ -218,7 +218,7 @@ pub struct TrendStrategy {
     exit_seq: u64,
     /// Last content written to the position file ("" = file removed), so an
     /// unchanged position is not rewritten on every tick (audit D10).
-    last_saved_position: std::sync::Mutex<Option<String>>,
+    last_saved_position: parking_lot::Mutex<Option<String>>,
     /// Client ids to cancel on the next engine cycle (stale entries).
     cancel_queue: Vec<String>,
     /// Snapshot captured when the current entry intent was emitted.
@@ -269,7 +269,7 @@ pub struct TrendStrategy {
     /// Shared across all pairs' trend instances: which pairs currently hold a
     /// trend slot (open position or entry order pending). Enforces
     /// `config.max_positions`. None = no cross-pair limit.
-    position_registry: Option<Arc<std::sync::Mutex<std::collections::HashSet<String>>>>,
+    position_registry: Option<Arc<parking_lot::Mutex<std::collections::HashSet<String>>>>,
 }
 
 impl TrendStrategy {
@@ -304,7 +304,7 @@ impl TrendStrategy {
             entry_seq: 0,
             pending_exits: std::collections::VecDeque::new(),
             exit_seq: 0,
-            last_saved_position: std::sync::Mutex::new(None),
+            last_saved_position: parking_lot::Mutex::new(None),
             cancel_queue: Vec::new(),
             entry_attribution: None,
             pending_exit_qty: 0.0,
@@ -331,7 +331,7 @@ impl TrendStrategy {
     /// `config.max_positions` caps concurrent trend positions fleet-wide.
     pub fn with_position_registry(
         mut self,
-        registry: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+        registry: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
     ) -> Self {
         self.position_registry = Some(registry);
         self
@@ -427,7 +427,7 @@ impl TrendStrategy {
 
     fn sync_position_slot(&self) {
         if let Some(reg) = &self.position_registry {
-            let mut set = reg.lock().unwrap_or_else(|e| e.into_inner());
+            let mut set = reg.lock();
             if self.holds_position_slot() {
                 set.insert(self.pair.clone());
             } else {
@@ -444,7 +444,7 @@ impl TrendStrategy {
         }
         match &self.position_registry {
             Some(reg) => {
-                let set = reg.lock().unwrap_or_else(|e| e.into_inner());
+                let set = reg.lock();
                 set.iter().filter(|p| **p != self.pair).count() >= max
             }
             None => false,
@@ -688,7 +688,7 @@ impl TrendStrategy {
             };
             match serde_json::to_string_pretty(&state) {
                 Ok(json) => {
-                    let mut last = self.last_saved_position.lock().unwrap();
+                    let mut last = self.last_saved_position.lock();
                     if last.as_deref() == Some(json.as_str()) {
                         return; // unchanged since the last write
                     }
@@ -703,7 +703,7 @@ impl TrendStrategy {
                 Err(e) => warn!("Failed to serialize trend position for {}: {}", self.pair, e),
             }
         } else {
-            let mut last = self.last_saved_position.lock().unwrap();
+            let mut last = self.last_saved_position.lock();
             if last.as_deref() == Some("") {
                 return;
             }
@@ -1677,6 +1677,18 @@ fn trend_exit_message(pair: &str, reason: &str, exit_price: f64, pnl: f64, runni
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Per-process temp dir for trend position files, so tests never write into
+    /// (or read stale files from) the real `data/` folder.
+    fn test_state_dir() -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("trend-tests-{}", std::process::id()));
+        std::fs::create_dir_all(&d).ok();
+        d
+    }
+
+    fn test_trend(pair: &str, config: &TrendConfig, telegram: crate::notifications::TelegramBot) -> TrendStrategy {
+        TrendStrategy::new_with_state_dir(pair, config, telegram, test_state_dir().to_str().unwrap())
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
 
     /// Unique per-call pair so a test's `data/{pair}_trend_position.json` can't be
@@ -1770,7 +1782,7 @@ mod tests {
         let mut config = base_test_config();
         config.trade_shorts = trade_shorts;
         let tg = crate::notifications::TelegramBot::new("", "");
-        let mut s = TrendStrategy::new(pair, &config, tg);
+        let mut s = test_trend(pair, &config, tg);
         for i in 0..260 {
             let p = 100.0 + (i as f64 * 0.01); // gentle drift, keeps ATR modest
             s.update_indicators(&Bar::new(p - 0.5, p + 0.5, p - 0.25, p, 100.0, 0));
@@ -2101,8 +2113,8 @@ mod tests {
 
     // ── helpers for the on_tick flow tests above ──
 
-    fn registry_with(pairs: &[&str]) -> std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>> {
-        std::sync::Arc::new(std::sync::Mutex::new(pairs.iter().map(|p| p.to_string()).collect()))
+    fn registry_with(pairs: &[&str]) -> std::sync::Arc<parking_lot::Mutex<std::collections::HashSet<String>>> {
+        std::sync::Arc::new(parking_lot::Mutex::new(pairs.iter().map(|p| p.to_string()).collect()))
     }
 
     #[test]
@@ -2110,10 +2122,10 @@ mod tests {
         let mut cfg = base_test_config();
         cfg.max_positions = 2;
         let reg = registry_with(&["BNB-USDT", "XRP-USDT"]);
-        let doge = TrendStrategy::new("DOGE-USDT", &cfg, TelegramBot::new("", ""))
+        let doge = test_trend("DOGE-USDT", &cfg, TelegramBot::new("", ""))
             .with_position_registry(reg.clone());
         assert!(doge.position_slots_full(), "2 of 2 slots held by other pairs");
-        let bnb = TrendStrategy::new("BNB-USDT", &cfg, TelegramBot::new("", ""))
+        let bnb = test_trend("BNB-USDT", &cfg, TelegramBot::new("", ""))
             .with_position_registry(reg);
         assert!(!bnb.position_slots_full(), "a pair's own slot never blocks it");
     }
@@ -2121,7 +2133,7 @@ mod tests {
     #[test]
     fn max_positions_zero_means_unlimited() {
         let cfg = base_test_config(); // max_positions defaults to 0
-        let s = TrendStrategy::new("DOGE-USDT", &cfg, TelegramBot::new("", ""))
+        let s = test_trend("DOGE-USDT", &cfg, TelegramBot::new("", ""))
             .with_position_registry(registry_with(&["A", "B", "C", "D"]));
         assert!(!s.position_slots_full());
     }
@@ -2131,9 +2143,9 @@ mod tests {
         let mut cfg = base_test_config();
         cfg.max_positions = 1;
         let reg = registry_with(&[]);
-        let mut a = TrendStrategy::new("BNB-USDT", &cfg, TelegramBot::new("", ""))
+        let mut a = test_trend("BNB-USDT", &cfg, TelegramBot::new("", ""))
             .with_position_registry(reg.clone());
-        let b = TrendStrategy::new("XRP-USDT", &cfg, TelegramBot::new("", ""))
+        let b = test_trend("XRP-USDT", &cfg, TelegramBot::new("", ""))
             .with_position_registry(reg.clone());
         a.pending_entry = Some(OrderSide::Buy); // entry order placed, not yet filled
         a.sync_position_slot();
@@ -2147,7 +2159,7 @@ mod tests {
     fn config_clone_keeps_every_field() {
         let mut cfg = base_test_config();
         cfg.max_positions = 3;
-        let s = TrendStrategy::new("BNB-USDT", &cfg, TelegramBot::new("", ""));
+        let s = test_trend("BNB-USDT", &cfg, TelegramBot::new("", ""));
         assert_eq!(s.config.max_positions, 3);
     }
 
@@ -2224,7 +2236,7 @@ mod tests {
         config.entry_score_threshold = 1;
         config.adx_gate_threshold = 0.1; // effectively disable ADX gate for the test
         let tg = crate::notifications::TelegramBot::new("", "");
-        let mut s = TrendStrategy::new("TESTPAIR-USDT", &config, tg);
+        let mut s = test_trend("TESTPAIR-USDT", &config, tg);
         for i in 0..260 {
             let p = 100.0 * 1.005_f64.powi(i as i32); // smooth compounding uptrend
             s.update_indicators(&Bar::new(p * 0.999, p * 1.001, p * 0.9985, p, 100.0, 0));
@@ -2377,8 +2389,7 @@ mod tests {
         // (which save_position() into data/TESTPAIR_USDT_trend_position.json on
         // every run_tick) can't race this test's write→load window. The position
         // file path is derived from pair, so a unique pair = a unique file.
-        let path = std::path::PathBuf::from("data/TESTRESTOR_USDT_trend_position.json");
-        std::fs::create_dir_all("data").ok();
+        let path = test_state_dir().join("TESTRESTOR_USDT_trend_position.json");
         std::fs::write(&path, state_json).unwrap();
 
         let config = {
@@ -2389,7 +2400,7 @@ mod tests {
         };
         let tg = crate::notifications::TelegramBot::new("", "");
         // new() calls load_position, which must back-fill last_funding_time.
-        let mut s = TrendStrategy::new("TESTRESTOR-USDT", &config, tg)
+        let mut s = test_trend("TESTRESTOR-USDT", &config, tg)
             .with_perp(std::sync::Arc::new(FakePerp { mark: 100.0, funding: 0.0001 }));
         let _ = std::fs::remove_file(&path); // clean up the temp state file
 
@@ -2771,7 +2782,7 @@ mod tests {
     #[test]
     fn trend_indicators_keep_updating_with_a_fixed_size_sliding_window() {
         let tg = crate::notifications::TelegramBot::new("", "");
-        let mut s = TrendStrategy::new("SLIDE-USDT", &base_test_config(), tg);
+        let mut s = test_trend("SLIDE-USDT", &base_test_config(), tg);
         s.position = None;
         let all: Vec<Bar> = (0..400).map(|i| {
             let c = 100.0 + i as f64 * 0.5;

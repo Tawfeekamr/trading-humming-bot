@@ -1,4 +1,3 @@
-use trading_engine_core::strategy::trend::TrendStrategy;
 use trading_engine_core::config::TrendConfig;
 use trading_engine_core::models::bar::Bar;
 use trading_engine_core::connector::types::OrderBook;
@@ -78,7 +77,7 @@ fn make_ctx(bars: Vec<Bar>) -> TickContext {
 #[tokio::test]
 async fn test_trend_does_not_reprocess_old_bars() {
     let config = make_config();
-    let mut strategy = TrendStrategy::new("BTC-USDT", &config, TelegramBot::disabled());
+    let mut strategy = test_trend("BTC-USDT", &config, TelegramBot::disabled());
 
     // First tick: feed 40 bars (should warm up ADX which needs 28)
     let bars_40 = make_bars(40);
@@ -107,7 +106,7 @@ async fn test_trend_does_not_reprocess_old_bars() {
 #[tokio::test]
 async fn test_trend_adx_valid_after_incremental_feed() {
     let config = make_config();
-    let mut strategy = TrendStrategy::new("BTC-USDT", &config, TelegramBot::disabled());
+    let mut strategy = test_trend("BTC-USDT", &config, TelegramBot::disabled());
 
     // Feed 50 bars incrementally (simulating live bar-by-bar arrivals)
     for batch_end in 1..=50 {
@@ -129,4 +128,16 @@ async fn test_trend_adx_valid_after_incremental_feed() {
         "ADX should not be 0.0 after 50 bars of trending data. Got: {}",
         status.details
     );
+}
+
+/// Per-process temp dir for trend position files, so tests never write into
+/// (or read stale files from) the real `data/` folder.
+fn test_state_dir() -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("trend-tests-{}", std::process::id()));
+    std::fs::create_dir_all(&d).ok();
+    d
+}
+
+fn test_trend(pair: &str, config: &trading_engine_core::config::TrendConfig, telegram: trading_engine_core::notifications::TelegramBot) -> trading_engine_core::strategy::trend::TrendStrategy {
+    trading_engine_core::strategy::trend::TrendStrategy::new_with_state_dir(pair, config, telegram, test_state_dir().to_str().unwrap())
 }

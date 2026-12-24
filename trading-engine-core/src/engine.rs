@@ -205,8 +205,14 @@ impl Engine {
             last_live_poll: None,
         };
         // Init signal engine after self.config is set
-        engine.signal = engine.config.signal.as_ref().filter(|s| s.enabled).map(|sc| {
-            SignalEngine::new(sc, Some(telegram.clone_for_signal()))
+        engine.signal = engine.config.signal.as_ref().filter(|s| s.enabled).and_then(|sc| {
+            match SignalEngine::new(sc, Some(telegram.clone_for_signal())) {
+                Ok(se) => Some(se),
+                Err(e) => {
+                    error!("Signal journal could not be opened ({e}); signal engine DISABLED, other engines keep running");
+                    None
+                }
+            }
         });
         engine
     }

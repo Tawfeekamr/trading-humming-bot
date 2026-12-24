@@ -5,7 +5,7 @@ use rusqlite_migration::{M, Migrations};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::sync::OnceLock;
 use tracing::{error, info};
 
@@ -212,14 +212,14 @@ impl UnifiedTradeJournal {
     }
 
     fn init_db(&self) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock();
         migrations().to_latest(&mut conn)?;
         Ok(())
     }
 
     /// True if the unified table has no rows yet (→ backfill from per-engine journals).
     pub fn is_empty(&self) -> bool {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock();
         conn.query_row("SELECT COUNT(*) FROM trades", [], |r| r.get::<_, i64>(0))
             .unwrap_or(0) == 0
     }
@@ -252,7 +252,7 @@ impl UnifiedTradeJournal {
             (pnl, None) // no notional info → log as-is (rare)
         };
         let fees = ctx.fees.or(computed_fees);
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock();
         match conn.execute(
             "INSERT OR IGNORE INTO trades
              (timestamp, engine, pair, side, entry_price, exit_price, quantity, pnl, exit_reason,
@@ -278,7 +278,7 @@ impl UnifiedTradeJournal {
     /// Correct a booked row once the real fill is known: add `pnl_delta` and
     /// `fee_delta`, and set the actual exit price.
     pub fn adjust_trade(&self, row_id: i64, pnl_delta: f64, exit_price: f64, fee_delta: f64) {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock();
         if let Err(e) = conn.execute(
             "UPDATE trades SET pnl = pnl + ?1, exit_price = ?2, fees = COALESCE(fees, 0) + ?3 WHERE id = ?4",
             rusqlite::params![pnl_delta, exit_price, fee_delta, row_id],
@@ -289,7 +289,7 @@ impl UnifiedTradeJournal {
 
     /// Remove a booked row whose exit order never executed.
     pub fn delete_trade(&self, row_id: i64) {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock();
         if let Err(e) = conn.execute("DELETE FROM trades WHERE id = ?1", rusqlite::params![row_id]) {
             error!("Unified journal delete failed (row {}): {}", row_id, e);
         }
@@ -356,7 +356,7 @@ impl UnifiedTradeJournal {
              "WHERE action LIKE 'CLOSE_%' AND action NOT IN ('CLOSE_tp1', 'CLOSE_tp2')"),
         ];
         let mut total = 0usize;
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock();
         // Clear backfilled rows + rebuild. Catches both formats:
         // - New format: is_backfilled=1 (real exit_reasons like tp3, stop_loss)
         // - Old format: exit_reason='backfilled' (from before is_backfilled column existed)
@@ -412,7 +412,7 @@ impl UnifiedTradeJournal {
         pair: Option<&str>,
         limit: u32,
     ) -> Result<Vec<TradeRow>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock();
         // (?N IS NULL OR col = ?N) lets one fixed SQL string cover all
         // filter combinations — no dynamic param binding (rusqlite rejects
         // unused named params).
@@ -463,7 +463,7 @@ impl UnifiedTradeJournal {
     pub fn enrich_signal_audit(&self) -> Result<usize> {
         let db = self.data_dir.join("signal_journal.db");
         if !db.exists() { return Ok(0); }
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock();
         let _ = conn.execute("DETACH DATABASE sig;", []); // ignore "no such database" if not attached
         conn.execute("ATTACH DATABASE ?1 AS sig;", rusqlite::params![db.to_string_lossy()])?;
         let updated = conn.execute(
@@ -496,7 +496,7 @@ impl UnifiedTradeJournal {
         min_profit_factor: f64,
         min_win_rate_pct: f64,
     ) -> Result<PaperPromotionReport> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT engine, pair,
                     COUNT(*) AS trades,
@@ -652,7 +652,7 @@ pub fn enrich_signal_audit_if_present() {
 pub fn realized_pnl(engine: &str, pair: &str) -> f64 {
     match UnifiedTradeJournal::new() {
         Ok(j) => {
-            let conn = j.conn.lock().unwrap();
+            let conn = j.conn.lock();
             conn.query_row(
                 "SELECT COALESCE(SUM(pnl),0) FROM trades WHERE engine=?1 AND pair=?2",
                 rusqlite::params![engine, pair],
@@ -690,7 +690,7 @@ mod tests {
     }
 
     fn count(j: &UnifiedTradeJournal, engine: &str, pair: &str) -> i64 {
-        let conn = j.conn.lock().unwrap();
+        let conn = j.conn.lock();
         conn.query_row(
             "SELECT COUNT(*) FROM trades WHERE engine=?1 AND pair=?2",
             rusqlite::params![engine, pair],
@@ -749,7 +749,7 @@ mod tests {
         // An OLD live log (25 h ago) — distinct from the new close.
         let old_ts = (Utc::now() - Duration::hours(25)).to_rfc3339();
         {
-            let conn = j.conn.lock().unwrap();
+            let conn = j.conn.lock();
             conn.execute(
                 "INSERT INTO trades (timestamp, engine, pair, pnl, exit_reason, is_backfilled)
                  VALUES (?1, 'signal', 'ADA-USDT', -10.0, 'stop_loss', 0)",
@@ -786,7 +786,7 @@ mod tests {
     }
 
     fn sum_pnl(j: &UnifiedTradeJournal, engine: &str) -> f64 {
-        let conn = j.conn.lock().unwrap();
+        let conn = j.conn.lock();
         conn.query_row(
             "SELECT COALESCE(SUM(pnl), 0) FROM trades WHERE engine=?1",
             rusqlite::params![engine],
@@ -842,7 +842,7 @@ mod tests {
         let j = UnifiedTradeJournal::new_at(tmp.path().join("trades.db")).unwrap();
         let earlier = (Utc::now() - Duration::hours(3)).to_rfc3339();
         {
-            let conn = j.conn.lock().unwrap();
+            let conn = j.conn.lock();
             conn.execute(
                 "INSERT INTO trades (timestamp, engine, pair, pnl, exit_reason, is_backfilled)
                  VALUES (?1, 'signal', 'ADA-USDT', -84.7, 'stop_loss', 0)",
@@ -863,7 +863,7 @@ mod tests {
         let j = UnifiedTradeJournal::new_at(tmp.path().join("trades.db")).unwrap();
         let now = Utc::now().to_rfc3339();
         {
-            let conn = j.conn.lock().unwrap();
+            let conn = j.conn.lock();
             for pnl in [100.0, -40.0, 80.0] {
                 conn.execute(
                     "INSERT INTO trades (timestamp, engine, pair, pnl, exit_reason, is_backfilled)
@@ -899,7 +899,7 @@ mod tests {
         entry: Option<f64>, exitp: Option<f64>, qty: Option<f64>, pnl: f64,
         reason: Option<&str>, dur: Option<i64>, backfilled: bool,
     ) {
-        let conn = j.conn.lock().unwrap();
+        let conn = j.conn.lock();
         conn.execute(
             "INSERT INTO trades (timestamp, engine, pair, side, entry_price, exit_price,
                  quantity, pnl, exit_reason, duration_mins, is_backfilled)
@@ -993,7 +993,7 @@ mod tests {
         let j = UnifiedTradeJournal::new_at(tmp.path().join("trades.db")).unwrap();
         // A signal trade in trades.db with NULL audit fields.
         {
-            let c = j.conn.lock().unwrap();
+            let c = j.conn.lock();
             c.execute(
                 "INSERT INTO trades (timestamp, engine, pair, side, entry_price, exit_price, quantity, pnl, exit_reason, is_backfilled)
                  VALUES ('2026-07-22T07:37:00Z','signal','CRO-USDT','BUY',0.0576,0.0580,29084.0,16.85,'tp1',0)",
@@ -1017,7 +1017,7 @@ mod tests {
         let n = j.enrich_signal_audit().unwrap();
         assert_eq!(n, 1, "one signal row should be enriched");
         let row: (Option<f64>, Option<f64>, Option<String>, Option<String>) = {
-            let c = j.conn.lock().unwrap();
+            let c = j.conn.lock();
             c.query_row(
                 "SELECT sl_price, tp_price, entry_reason, context_json FROM trades WHERE engine='signal'",
                 [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
@@ -1073,17 +1073,17 @@ mod tests {
         j.log_trade("grid", "BNB-USDT", Some("BUY"), Some(600.0), Some(610.0), Some(1.0),
             10.0, Some("grid_sell"), None, &gross).expect("row id");
         let pnl_of = |id: i64| -> f64 {
-            let c = j.conn.lock().unwrap();
+            let c = j.conn.lock();
             c.query_row("SELECT pnl FROM trades WHERE id=?1", [id], |r| r.get(0)).unwrap()
         };
         assert!((pnl_of(id) - 9.0).abs() < 1e-9, "net row kept as booked");
         j.adjust_trade(id, -0.5, 609.5, 0.2);
         assert!((pnl_of(id) - 8.5).abs() < 1e-9);
         j.delete_trade(id);
-        let n: i64 = j.conn.lock().unwrap()
+        let n: i64 = j.conn.lock()
             .query_row("SELECT COUNT(*) FROM trades WHERE engine='trend'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 0);
-        let g: f64 = j.conn.lock().unwrap()
+        let g: f64 = j.conn.lock()
             .query_row("SELECT pnl FROM trades WHERE engine='grid'", [], |r| r.get(0)).unwrap();
         assert!((g - (10.0 - 1.21)).abs() < 1e-9, "gross callers still get the estimate: {}", g);
     }

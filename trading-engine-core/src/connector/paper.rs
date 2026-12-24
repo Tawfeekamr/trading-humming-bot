@@ -411,7 +411,7 @@ impl PaperTradeEngine {
 
 /// Connector trait implementation for paper trading
 pub struct PaperTradeConnector {
-    engine: std::sync::Mutex<PaperTradeEngine>,
+    engine: parking_lot::Mutex<PaperTradeEngine>,
     market_data: Option<BinanceRest>,
     state_path: Option<PathBuf>,
 }
@@ -420,7 +420,7 @@ impl PaperTradeConnector {
     /// Paper-only constructor (no real market data). Kept for backward compat.
     pub fn new(balances: std::collections::HashMap<String, f64>) -> Self {
         Self {
-            engine: std::sync::Mutex::new(PaperTradeEngine::new(balances)),
+            engine: parking_lot::Mutex::new(PaperTradeEngine::new(balances)),
             market_data: None,
             state_path: None,
         }
@@ -435,7 +435,7 @@ impl PaperTradeConnector {
         testnet: bool,
     ) -> Self {
         Self {
-            engine: std::sync::Mutex::new(PaperTradeEngine::new(balances)),
+            engine: parking_lot::Mutex::new(PaperTradeEngine::new(balances)),
             market_data: Some(BinanceRest::new(api_key, api_secret, testnet)),
             state_path: None,
         }
@@ -445,7 +445,7 @@ impl PaperTradeConnector {
         let path = path.into();
         if let Ok(content) = std::fs::read_to_string(&path) {
             if let Ok(state) = serde_json::from_str::<PaperState>(&content) {
-                if let Ok(mut engine) = self.engine.lock() {
+                { let mut engine = self.engine.lock();
                     // Paper balances are re-seeded on every start, so orders saved
                     // by the previous run refer to cash and coins that no longer
                     // exist (2026-11-28: 152 ghost orders — stale signal market
@@ -470,7 +470,7 @@ impl PaperTradeConnector {
     fn persist_state(&self) -> anyhow::Result<()> {
         let Some(path) = &self.state_path else { return Ok(()); };
         let content = {
-            let engine = self.engine.lock().unwrap();
+            let engine = self.engine.lock();
             serde_json::to_string_pretty(&PaperState {
                 open_orders: engine.open_orders.clone(),
                 next_order_id: engine.next_order_id,
@@ -485,7 +485,7 @@ impl PaperTradeConnector {
 
     /// Set the per-symbol fill cooldown (ms). Call after constructing.
     pub fn with_fill_cooldown(self, ms: i64) -> Self {
-        if let Ok(mut engine) = self.engine.lock() {
+        { let mut engine = self.engine.lock();
             engine.set_fill_cooldown(ms);
         }
         self
@@ -493,7 +493,7 @@ impl PaperTradeConnector {
 
     /// Configure slippage + tiered fees. Call after constructing.
     pub fn with_realism(self, slippage_bps: f64, taker_fee_bps: f64, maker_fee_bps: f64) -> Self {
-        if let Ok(mut engine) = self.engine.lock() {
+        { let mut engine = self.engine.lock();
             engine.set_realism(slippage_bps, taker_fee_bps, maker_fee_bps);
         }
         self
@@ -504,7 +504,7 @@ impl PaperTradeConnector {
 impl crate::connector::Connector for PaperTradeConnector {
     async fn place_order(&self, req: &OrderRequest) -> anyhow::Result<OrderResponse> {
         let resp = {
-            let mut engine = self.engine.lock().unwrap();
+            let mut engine = self.engine.lock();
             engine.place_order(req)?
         };
         self.persist_state()?;
@@ -513,7 +513,7 @@ impl crate::connector::Connector for PaperTradeConnector {
 
     async fn cancel_order(&self, _symbol: &str, order_id: &str) -> anyhow::Result<()> {
         {
-            let mut engine = self.engine.lock().unwrap();
+            let mut engine = self.engine.lock();
             engine.cancel_order(order_id)?;
         }
         self.persist_state()
@@ -521,7 +521,7 @@ impl crate::connector::Connector for PaperTradeConnector {
 
     async fn cancel_all_orders(&self, symbol: &str) -> anyhow::Result<Vec<CancelResult>> {
         let cancelled = {
-            let mut engine = self.engine.lock().unwrap();
+            let mut engine = self.engine.lock();
             engine.cancel_all_orders(symbol)
         };
         self.persist_state()?;
@@ -529,17 +529,17 @@ impl crate::connector::Connector for PaperTradeConnector {
     }
 
     async fn take_dropped_orders(&self) -> Vec<String> {
-        let mut engine = self.engine.lock().unwrap();
+        let mut engine = self.engine.lock();
         std::mem::take(&mut engine.dropped)
     }
 
     async fn get_balances(&self) -> anyhow::Result<std::collections::HashMap<String, f64>> {
-        let engine = self.engine.lock().unwrap();
+        let engine = self.engine.lock();
         Ok(engine.balances().clone())
     }
 
     async fn get_open_orders(&self, symbol: &str) -> anyhow::Result<Vec<OpenOrder>> {
-        let engine = self.engine.lock().unwrap();
+        let engine = self.engine.lock();
         Ok(engine.open_orders(symbol))
     }
 
@@ -566,7 +566,7 @@ impl crate::connector::Connector for PaperTradeConnector {
 
     async fn try_fill_at_price(&self, symbol: &str, market_price: f64) -> Vec<Fill> {
         let (fills, book_changed) = {
-            let mut engine = self.engine.lock().unwrap();
+            let mut engine = self.engine.lock();
             let before = engine.open_order_count();
             let fills = engine.try_fill_at_price(symbol, market_price);
             (fills, engine.open_order_count() != before)
@@ -588,7 +588,7 @@ impl crate::connector::Connector for PaperTradeConnector {
     /// (idempotent) or when cash cannot cover the cost (funding would mint
     /// value; the naked-sell clamp still bounds that position's exits).
     async fn fund_reconstructed_position(&self, symbol: &str, qty: f64, entry_price: f64, already_reconstructed: f64) -> anyhow::Result<f64> {
-        let mut engine = self.engine.lock().unwrap();
+        let mut engine = self.engine.lock();
         let (base, quote) = {
             let (b, q) = split_pair(symbol);
             (b.to_string(), q.to_string())
@@ -622,12 +622,12 @@ impl crate::connector::Connector for PaperTradeConnector {
     /// paper connector tracks these; live connectors keep balances at the
     /// exchange and return the trait defaults (None).
     fn paper_realized_pnl(&self) -> Option<f64> {
-        let engine = self.engine.lock().unwrap();
+        let engine = self.engine.lock();
         Some(engine.realized_pnl())
     }
 
     fn paper_cost_basis(&self) -> Option<HashMap<String, (f64, f64)>> {
-        let engine = self.engine.lock().unwrap();
+        let engine = self.engine.lock();
         Some(engine.cost_basis().clone())
     }
 }
