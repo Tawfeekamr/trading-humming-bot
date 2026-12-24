@@ -53,3 +53,32 @@ def scout_report(data_dir: Path = DEFAULT_DIR) -> str:
         finally:
             con.close()
     return "\n".join(lines)
+
+
+def _scout_cutoff(cutoff: str) -> str:
+    """Journal times are 'YYYY-MM-DD HH:MM'; accept ISO ('T') or date-only cutoffs."""
+    return cutoff.replace("T", " ")[:16]
+
+
+def scout_pnl(cutoffs: list[str], data_dir: Path = DEFAULT_DIR) -> list[float] | None:
+    """Realised P&L of scout trades closed since each cutoff. None = no journal yet."""
+    db = data_dir / "scout_journal.db"
+    if not db.exists():
+        return None
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        return [float(con.execute(
+            "SELECT COALESCE(SUM(pnl),0) FROM trades WHERE status='closed' AND exit_time >= ?",
+            (_scout_cutoff(c),)).fetchone()[0] or 0.0) for c in cutoffs]
+    finally:
+        con.close()
+
+
+def scout_bots_line(data_dir: Path = DEFAULT_DIR) -> str:
+    """One-line summary for /bots."""
+    hb_path = data_dir / "heartbeat.json"
+    if not hb_path.exists():
+        return "<b>SCOUT</b> (paper): no run yet"
+    hb = json.loads(hb_path.read_text())
+    return (f"<b>SCOUT</b> (paper) P&L: ${hb.get('realised', 0):+.2f} | Open: {hb.get('open', 0)}/3"
+            f" | Closed: {hb.get('closed', 0)} | last run {hb.get('last_success')}")
