@@ -8,7 +8,7 @@ Amodei, D., Olah, C., Steinhardt, J., Christiano, P., Schulman, J. and Mané, D.
 
 Ang, A. and Timmermann, A. (2012) 'Regime Changes and Financial Markets', *Annual Review of Financial Economics*, 4, pp. 313–337.
 
-Bailey, D.H. and López de Prado, M. (2014) 'The Deflated Sharpe Ratio', *Journal of Portfolio Management*, 40(5), pp. 94–107.
+Bailey, D.H. and López de Prado, M. (2014) 'The Deflated Sharpe Ratio: Correcting for Selection Bias, Backtest Overfitting and Non-Normality', *Journal of Portfolio Management*, 40(5), pp. 94–107.
 
 Bailey, D.H., Borwein, J.M., López de Prado, M. and Zhu, Q.J. (2017) 'The Probability of Backtest Overfitting', *Journal of Computational Finance*, 20(4), pp. 39–69. doi:10.21314/JCF.2016.322.
 
@@ -46,7 +46,7 @@ Gort, B.J.D., Liu, X.-Y., Sun, X., Gao, J., Chen, S. and Wang, C.D. (2022) 'Deep
 
 Guo, C., Pleiss, G., Sun, Y. and Weinberger, K.Q. (2017) 'On Calibration of Modern Neural Networks', *Proceedings of the 34th International Conference on Machine Learning (ICML 2017)*, PMLR 70, pp. 1321–1330.
 
-Hafsi, Y. and Vittori, E. (2024) 'Optimal Execution with Reinforcement Learning', arXiv:2411.06389.
+Hafsi, Y. and Vittori, E. (2024) 'Optimal Execution with Reinforcement Learning in a Multi-Agent Market Simulator', arXiv:2411.06389.
 
 Hambly, B., Xu, R. and Yang, H. (2023) 'Recent Advances in Reinforcement Learning in Finance', *Mathematical Finance*, 33(3), pp. 437–503.
 
@@ -118,7 +118,7 @@ Théate, T. and Ernst, D. (2021) 'An Application of Deep Reinforcement Learning 
 
 Tsang, E.W.K. (2014) 'Generalizing from Research Findings: The Merits of Case Studies', *International Journal of Management Reviews*, 16(4), pp. 369–383.
 
-Wang, Z., Ventre, C. and Polukarov, M. (2025) 'Robust Market Making: To Quote, or not To Quote', arXiv:2508.16588.
+Wang, Z., Ventre, C. and Polukarov, M. (2023) 'Robust Market Making: To Quote, or not To Quote', *Proceedings of the Fourth ACM International Conference on AI in Finance (ICAIF '23)*. New York: ACM. doi:10.1145/3604237.3626858.
 
 White, H. (2000) 'A Reality Check for Data Snooping', *Econometrica*, 68(5), pp. 1097–1126.
 

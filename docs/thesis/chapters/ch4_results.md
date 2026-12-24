@@ -35,7 +35,7 @@ The concealed component works through a change in which active actions the agent
 
 The bar-level counts confirm both components. Of the trained agent's 4,320 bars per asset, explicit FLAT accounts for 1,812 (41.9%) on ETH and 1,980 (45.8%) on BNB; active actions holding no position account for 1,979 (45.8%) and 1,806 (41.8%); and active actions holding a position account for only 529 (12.2%) and 534 (12.4%).
 
-This dissertation calls the second pattern concealed abstention: selecting nominally active actions that deploy little or no capital in practice. The term is descriptive, not a claim of priority; learned abstention has been reported before in market making (Wang, Ventre and Polukarov, 2025). What this study adds is the measured split between the explicit and concealed parts. Concealed abstention is what makes the failure invisible: neither the action distribution nor time in market reveals it.
+This dissertation calls the second pattern concealed abstention: selecting nominally active actions that deploy little or no capital in practice. The term is descriptive, not a claim of priority; learned abstention has been reported before in market making (Wang, Ventre and Polukarov, 2023). What this study adds is the measured split between the explicit and concealed parts. Concealed abstention is what makes the failure invisible: neither the action distribution nor time in market reveals it.
 
 ### Why the agent abstained
 
