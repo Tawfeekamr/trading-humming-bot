@@ -25,6 +25,12 @@ COPY src/ /app/src/
 # Copy utility scripts
 COPY scripts/ /app/scripts/
 
+# Scout paper runner (src/scout/runner.py) reuses the scout backtest's panel /
+# portfolio / sim code unchanged, so live trades = backtest trades on the same bars.
+# Pure pandas/numpy; only the scout sub-package is shipped.
+COPY backtest/__init__.py /app/backtest/__init__.py
+COPY backtest/scout/ /app/backtest/scout/
+
 # Ensure data/logs/config dirs exist (mounted as volumes at runtime)
 RUN mkdir -p /app/data /app/logs /app/config
 
