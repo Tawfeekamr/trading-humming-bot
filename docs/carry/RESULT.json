@@ -1,0 +1,410 @@
+{
+ "params": {
+  "start_equity": 10000.0,
+  "max_positions": 5,
+  "entry_trail": 0.0001,
+  "exit_trail": 3e-05,
+  "trail_days": 7,
+  "min_prints": 15,
+  "margin_ratio": 0.5,
+  "reset_up": 0.25,
+  "spot_fill_bps": 18,
+  "perp_fill_bps": 13,
+  "basis_haircut_bps": 10
+ },
+ "data": {
+  "universe_coins": 548,
+  "missing_funding": [],
+  "with_spot": 406,
+  "never_on_spot": [
+   "1000000BOBUSDT",
+   "1000RATSUSDT",
+   "1000XUSDT",
+   "4USDT",
+   "ACUUSDT",
+   "AI16ZUSDT",
+   "AIAUSDT",
+   "AIOTUSDT",
+   "AKEUSDT",
+   "ALCHUSDT",
+   "AMDUSDT",
+   "APRUSDT",
+   "ARCUSDT",
+   "ARIAUSDT",
+   "AZTECUSDT",
+   "BANUSDT",
+   "BASEDUSDT",
+   "BASUSDT",
+   "BEATUSDT",
+   "BIDUSDT",
+   "BILLUSDT",
+   "BIRBUSDT",
+   "BLESSUSDT",
+   "BOBUSDT",
+   "BROCCOLIF3BUSDT",
+   "BRUSDT",
+   "BSBUSDT",
+   "BSVUSDT",
+   "BTRUSDT",
+   "BTWUSDT",
+   "BULLAUSDT",
+   "BUSDT",
+   "BZUSDT",
+   "CHILLGUYUSDT",
+   "CLOUSDT",
+   "CLUSDT",
+   "COAIUSDT",
+   "CRCLUSDT",
+   "CYSUSDT",
+   "DAMUSDT",
+   "DRAMUSDT",
+   "DRIFTUSDT",
+   "EDGEUSDT",
+   "ESPORTSUSDT",
+   "EVAAUSDT",
+   "EWYUSDT",
+   "FARTCOINUSDT",
+   "FHEUSDT",
+   "FOLKSUSDT",
+   "GOATUSDT",
+   "GOOGLUSDT",
+   "GRIFFAINUSDT",
+   "GUAUSDT",
+   "HANAUSDT",
+   "HUSDT",
+   "ICNTUSDT",
+   "INTCUSDT",
+   "IPUSDT",
+   "JCTUSDT",
+   "JELLYJELLYUSDT",
+   "KGENUSDT",
+   "KORUUSDT",
+   "LABUSDT",
+   "LIGHTUSDT",
+   "LUNA2USDT",
+   "LYNUSDT",
+   "MELANIAUSDT",
+   "MEMEFIUSDT",
+   "MERLUSDT",
+   "MEWUSDT",
+   "MOCAUSDT",
+   "MOODENGUSDT",
+   "MRVLUSDT",
+   "MSTRUSDT",
+   "MUSDT",
+   "MUUSDT",
+   "MUUUSDT",
+   "MYROUSDT",
+   "MYXUSDT",
+   "NBISUSDT",
+   "NEIROETHUSDT",
+   "NVDAUSDT",
+   "ONUSDT",
+   "ORBSUSDT",
+   "PIEVERSEUSDT",
+   "PIPPINUSDT",
+   "PLAYUSDT",
+   "POPCATUSDT",
+   "POWERUSDT",
+   "PROMPTUSDT",
+   "PTBUSDT",
+   "PUMPBTCUSDT",
+   "QQQUSDT",
+   "QUSDT",
+   "RAVEUSDT",
+   "RAYSOLUSDT",
+   "RECALLUSDT",
+   "RIVERUSDT",
+   "SAMSUNGUSDT",
+   "SIRENUSDT",
+   "SKHYNIXUSDT",
+   "SKHYUSDT",
+   "SKRUSDT",
+   "SKYAIUSDT",
+   "SLXUSDT",
+   "SNDKUSDT",
+   "SNXXUSDT",
+   "SOONUSDT",
+   "SOXLUSDT",
+   "SOXSUSDT",
+   "SPACEUSDT",
+   "SPCXUSDT",
+   "SPXUSDT",
+   "SQDUSDT",
+   "STABLEUSDT",
+   "STBLUSDT",
+   "SWARMSUSDT",
+   "TACUSDT",
+   "TAUSDT",
+   "TOKENUSDT",
+   "TRADOORUSDT",
+   "TRUSTUSDT",
+   "TRUTHUSDT",
+   "TSLAUSDT",
+   "UAIUSDT",
+   "UBUSDT",
+   "USELESSUSDT",
+   "UXLINKUSDT",
+   "VELVETUSDT",
+   "VINEUSDT",
+   "VVVUSDT",
+   "WETUSDT",
+   "XAGUSDT",
+   "XAUUSDT",
+   "XNYUSDT",
+   "XPINUSDT",
+   "ZEREBROUSDT",
+   "ZETAUSDT",
+   "ZKJUSDT",
+   "ZORAUSDT",
+   "\u6211\u8e0f\u9a6c\u6765\u4e86USDT",
+   "\u9f99\u867eUSDT"
+  ]
+ },
+ "primary": {
+  "start": "2024-01-01",
+  "end": "2026-09-30",
+  "end_equity": 9857.07,
+  "ann_return": -0.005228808994131917,
+  "max_dd": -0.05378205912687117,
+  "quarters": 11,
+  "quarters_positive": 4,
+  "share_quarters_positive": 0.36363636363636365,
+  "gross_funding": 1660.13,
+  "costs": 1803.06,
+  "cost_share_of_funding": 1.0860968244486917,
+  "best_coin": "WIFUSDT",
+  "best_coin_funding": 170.18,
+  "ann_return_ex_best": -0.011517602415974104,
+  "resets": 79,
+  "round_trips": 186,
+  "avg_coins_held": 2.7209302325581395,
+  "time_in_market": 0.8308970099667774,
+  "quarterly_returns": {
+   "2024-03-31": 0.03587,
+   "2024-06-30": 0.00479,
+   "2024-09-30": -0.00404,
+   "2024-12-31": 0.00129,
+   "2025-03-31": 0.00153,
+   "2025-06-30": -0.00633,
+   "2025-09-30": -0.01548,
+   "2025-12-31": -0.00537,
+   "2026-03-31": -0.00268,
+   "2026-06-30": -0.00449,
+   "2026-09-30": -0.0185
+  },
+  "half1_net": 341.55,
+  "half2_net": -484.48,
+  "top_coins": [
+   [
+    "WIFUSDT",
+    170.18
+   ],
+   [
+    "ORDIUSDT",
+    157.23
+   ],
+   [
+    "1000PEPEUSDT",
+    139.61
+   ],
+   [
+    "1000SATSUSDT",
+    107.77
+   ],
+   [
+    "BNXUSDT",
+    89.82
+   ],
+   [
+    "AIUSDT",
+    62.77
+   ],
+   [
+    "MANTAUSDT",
+    58.84
+   ],
+   [
+    "1000BONKUSDT",
+    57.87
+   ],
+   [
+    "NEIROUSDT",
+    51.39
+   ],
+   [
+    "DOGSUSDT",
+    45.76
+   ]
+  ]
+ },
+ "primary_baseline_btc_eth": {
+  "start": "2024-01-01",
+  "end": "2026-09-30",
+  "end_equity": 11033.48,
+  "ann_return": 0.036463825344511314,
+  "max_dd": -0.005085138483112095,
+  "quarters": 11,
+  "quarters_positive": 11,
+  "share_quarters_positive": 1.0,
+  "gross_funding": 1270.92,
+  "costs": 237.44,
+  "cost_share_of_funding": 0.18682460415628557,
+  "best_coin": "BTCUSDT",
+  "best_coin_funding": 657.25,
+  "ann_return_ex_best": 0.013540126168237743,
+  "resets": 7,
+  "round_trips": 9,
+  "avg_coins_held": 1.9993355481727575,
+  "time_in_market": 0.9996677740863787,
+  "quarterly_returns": {
+   "2024-03-31": 0.02683,
+   "2024-06-30": 0.01598,
+   "2024-09-30": 0.00602,
+   "2024-12-31": 0.01641,
+   "2025-03-31": 0.00741,
+   "2025-06-30": 0.00513,
+   "2025-09-30": 0.00875,
+   "2025-12-31": 0.00663,
+   "2026-03-31": 0.00134,
+   "2026-06-30": 0.00084,
+   "2026-09-30": 0.00375
+  },
+  "half1_net": 766.59,
+  "half2_net": 266.9
+ },
+ "info_2021_2023": {
+  "start": "2021-01-01",
+  "end": "2023-12-31",
+  "end_equity": 12497.59,
+  "ann_return": 0.07727615830270262,
+  "max_dd": -0.021596252321816944,
+  "quarters": 12,
+  "quarters_positive": 6,
+  "share_quarters_positive": 0.5,
+  "gross_funding": 4552.77,
+  "costs": 2055.18,
+  "cost_share_of_funding": 0.4514132236598506,
+  "best_coin": "EGLDUSDT",
+  "best_coin_funding": 435.64,
+  "ann_return_ex_best": 0.06459037198569617,
+  "resets": 89,
+  "round_trips": 178,
+  "avg_coins_held": 2.8577520560462992,
+  "time_in_market": 0.7727688090161438,
+  "quarterly_returns": {
+   "2021-03-31": 0.15728,
+   "2021-06-30": 0.04216,
+   "2021-09-30": 0.02002,
+   "2021-12-31": 0.02462,
+   "2022-03-31": -0.00217,
+   "2022-06-30": -0.0003,
+   "2022-09-30": -0.00553,
+   "2022-12-31": -0.00016,
+   "2023-03-31": -0.0024,
+   "2023-06-30": 0.00067,
+   "2023-09-30": -0.00138,
+   "2023-12-31": 0.00272
+  },
+  "top_coins": [
+   [
+    "EGLDUSDT",
+    435.64
+   ],
+   [
+    "ALPHAUSDT",
+    333.79
+   ],
+   [
+    "IOTAUSDT",
+    316.57
+   ],
+   [
+    "1INCHUSDT",
+    310.07
+   ],
+   [
+    "1000SHIBUSDT",
+    200.51
+   ],
+   [
+    "SXPUSDT",
+    154.75
+   ],
+   [
+    "FTMUSDT",
+    150.16
+   ],
+   [
+    "DOGEUSDT",
+    144.8
+   ],
+   [
+    "YFIUSDT",
+    139.55
+   ],
+   [
+    "XLMUSDT",
+    121.17
+   ]
+  ]
+ },
+ "info_2021_2023_baseline_btc_eth": {
+  "start": "2021-01-01",
+  "end": "2023-12-31",
+  "end_equity": 12427.32,
+  "ann_return": 0.07525015375339184,
+  "max_dd": -0.0026653835259526915,
+  "quarters": 12,
+  "quarters_positive": 11,
+  "share_quarters_positive": 0.9166666666666666,
+  "gross_funding": 2784.42,
+  "costs": 357.1,
+  "cost_share_of_funding": 0.1282484259349456,
+  "best_coin": "ETHUSDT",
+  "best_coin_funding": 1475.52,
+  "ann_return_ex_best": 0.030820296669692437,
+  "resets": 11,
+  "round_trips": 13,
+  "avg_coins_held": 1.999390801096558,
+  "time_in_market": 0.999695400548279,
+  "quarterly_returns": {
+   "2021-03-31": 0.10857,
+   "2021-06-30": 0.03937,
+   "2021-09-30": 0.01462,
+   "2021-12-31": 0.03041,
+   "2022-03-31": 0.00548,
+   "2022-06-30": 0.0024,
+   "2022-09-30": -4e-05,
+   "2022-12-31": 0.00132,
+   "2023-03-31": 0.00498,
+   "2023-06-30": 0.00413,
+   "2023-09-30": 0.00327,
+   "2023-12-31": 0.00971
+  }
+ },
+ "go_checks": [
+  [
+   "Net annualised return \u2265 8%",
+   false
+  ],
+  [
+   "Max drawdown \u2264 5%",
+   false
+  ],
+  [
+   "Quarters positive \u2265 75%",
+   false
+  ],
+  [
+   "Annualised without best coin's funding \u2265 5%",
+   false
+  ],
+  [
+   "Both halves net positive",
+   false
+  ]
+ ],
+ "verdict": "NO-GO",
+ "runtime_s": 226.0
+}
