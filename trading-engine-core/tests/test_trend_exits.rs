@@ -105,7 +105,7 @@ async fn enter_position(strategy: &mut TrendStrategy, price: f64, qty: f64) {
 async fn test_stop_loss_triggers_exit() {
     let config = default_trend_config();
     let telegram = trading_engine_core::notifications::TelegramBot::new("", "");
-    let mut strategy = TrendStrategy::new("BTCUSDT", &config, telegram);
+    let mut strategy = test_trend("BTCUSDT", &config, telegram);
     warmup(&mut strategy, 50000.0);
 
     // Enter a position
@@ -136,7 +136,7 @@ async fn test_stop_loss_triggers_exit() {
 async fn test_breakeven_and_tp1_partial_at_1r() {
     let config = default_trend_config();
     let telegram = trading_engine_core::notifications::TelegramBot::new("", "");
-    let mut strategy = TrendStrategy::new("TP1-PARTIAL-USDT", &config, telegram);
+    let mut strategy = test_trend("TP1-PARTIAL-USDT", &config, telegram);
     warmup(&mut strategy, 50000.0);
     enter_position(&mut strategy, 50000.0, 0.1).await;
 
@@ -165,7 +165,7 @@ async fn test_partial_exit_fill_reconciles_across_restart() {
     let config = default_trend_config();
     let pair = "RESTART-PARTIAL-USDT";
     let tg1 = trading_engine_core::notifications::TelegramBot::new("", "");
-    let mut s1 = TrendStrategy::new(pair, &config, tg1);
+    let mut s1 = test_trend(pair, &config, tg1);
     warmup(&mut s1, 50000.0);
     enter_position(&mut s1, 50000.0, 0.1).await;
     let risk = 50000.0 - s1.calculate_stop_loss(50000.0, OrderSide::Buy);
@@ -177,18 +177,18 @@ async fn test_partial_exit_fill_reconciles_across_restart() {
     drop(s1);
 
     let tg2 = trading_engine_core::notifications::TelegramBot::new("", "");
-    let mut s2 = TrendStrategy::new(pair, &config, tg2);
+    let mut s2 = test_trend(pair, &config, tg2);
     assert!((s2.position().unwrap().remaining_qty - 0.067).abs() < 1e-9);
     s2.on_fill(&make_fill(OrderSide::Sell, tp1_price, tp1_qty)).await.unwrap();
     assert!((s2.position().unwrap().remaining_qty - 0.067).abs() < 1e-9);
-    let _ = std::fs::remove_file(format!("data/{}_trend_position.json", pair.replace("-", "_")));
+    let _ = std::fs::remove_file(test_state_dir().join(format!("{}_trend_position.json", pair.replace("-", "_"))));
 }
 /// TP2 closes 50% of the quantity remaining after TP1, leaving the runner.
 #[tokio::test]
 async fn test_tp2_closes_half_of_remaining_quantity() {
     let config = default_trend_config();
     let telegram = trading_engine_core::notifications::TelegramBot::new("", "");
-    let mut strategy = TrendStrategy::new("TP2-PARTIAL-USDT", &config, telegram);
+    let mut strategy = test_trend("TP2-PARTIAL-USDT", &config, telegram);
     warmup(&mut strategy, 50000.0);
     enter_position(&mut strategy, 50000.0, 0.1).await;
 
@@ -207,7 +207,7 @@ async fn test_tp2_closes_half_of_remaining_quantity() {
 async fn test_trailing_exit_closes_full_position() {
     let config = default_trend_config();
     let telegram = trading_engine_core::notifications::TelegramBot::new("", "");
-    let mut strategy = TrendStrategy::new("BTCUSDT", &config, telegram);
+    let mut strategy = test_trend("BTCUSDT", &config, telegram);
     warmup(&mut strategy, 50000.0);
     enter_position(&mut strategy, 50000.0, 0.1).await;
 
@@ -242,7 +242,7 @@ async fn test_trailing_exit_closes_full_position() {
 async fn test_trailing_stop_chandelier_exit() {
     let config = default_trend_config();
     let telegram = trading_engine_core::notifications::TelegramBot::new("", "");
-    let mut strategy = TrendStrategy::new("BTCUSDT", &config, telegram);
+    let mut strategy = test_trend("BTCUSDT", &config, telegram);
     warmup(&mut strategy, 50000.0);
     enter_position(&mut strategy, 50000.0, 0.1).await;
 
@@ -275,7 +275,7 @@ async fn test_trailing_stop_chandelier_exit() {
 async fn test_direction_flip_exit() {
     let config = default_trend_config();
     let telegram = trading_engine_core::notifications::TelegramBot::new("", "");
-    let mut strategy = TrendStrategy::new("BTCUSDT", &config, telegram);
+    let mut strategy = test_trend("BTCUSDT", &config, telegram);
     warmup(&mut strategy, 50000.0);
     enter_position(&mut strategy, 50000.0, 0.1).await;
 
@@ -303,19 +303,19 @@ async fn test_restored_position_backfills_hybrid_targets_without_exits() {
     let pair = "RESTORE-HYBRID-USDT";
 
     let tg1 = trading_engine_core::notifications::TelegramBot::new("", "");
-    let mut s1 = TrendStrategy::new(pair, &config, tg1);
+    let mut s1 = test_trend(pair, &config, tg1);
     warmup(&mut s1, 50000.0);
     enter_position(&mut s1, 50000.0, 0.1).await;
     drop(s1);
 
-    let path = format!("data/{}_trend_position.json", pair.replace("-", "_"));
+    let path = test_state_dir().join(format!("{}_trend_position.json", pair.replace("-", "_")));
     let content = std::fs::read_to_string(&path).expect("persisted position");
     let mut state: serde_json::Value = serde_json::from_str(&content).unwrap();
     state["position"]["tp_levels"] = serde_json::json!([]);
     std::fs::write(&path, serde_json::to_string(&state).unwrap()).unwrap();
 
     let tg2 = trading_engine_core::notifications::TelegramBot::new("", "");
-    let mut s2 = TrendStrategy::new(pair, &config, tg2);
+    let mut s2 = test_trend(pair, &config, tg2);
     let pos = s2.position().expect("position restored from disk");
     assert_eq!(pos.tp_levels.len(), 2, "empty persisted ladder is backfilled");
     let sl = s2.calculate_stop_loss(50000.0, OrderSide::Buy);
@@ -338,12 +338,12 @@ async fn test_restored_three_target_ladder_discards_tp3() {
     let config = default_trend_config();
     let pair = "RESTORE-LEGACY-3TP-USDT";
     let tg1 = trading_engine_core::notifications::TelegramBot::new("", "");
-    let mut s1 = TrendStrategy::new(pair, &config, tg1);
+    let mut s1 = test_trend(pair, &config, tg1);
     warmup(&mut s1, 50000.0);
     enter_position(&mut s1, 50000.0, 0.1).await;
     drop(s1);
 
-    let path = format!("data/{}_trend_position.json", pair.replace("-", "_"));
+    let path = test_state_dir().join(format!("{}_trend_position.json", pair.replace("-", "_")));
     let content = std::fs::read_to_string(&path).unwrap();
     let mut state: serde_json::Value = serde_json::from_str(&content).unwrap();
     state["position"]["stop_loss"] = serde_json::json!(50000.0);
@@ -356,7 +356,7 @@ async fn test_restored_three_target_ladder_discards_tp3() {
     std::fs::write(&path, serde_json::to_string(&state).unwrap()).unwrap();
 
     let tg2 = trading_engine_core::notifications::TelegramBot::new("", "");
-    let s2 = TrendStrategy::new(pair, &config, tg2);
+    let s2 = test_trend(pair, &config, tg2);
     let pos = s2.position().expect("legacy position restored");
     assert_eq!(pos.tp_levels.len(), 2);
     assert!((pos.tp_levels[0].price - 50100.0).abs() < 1e-9);
@@ -377,7 +377,7 @@ async fn test_trailing_stop_binds_to_atr_mult_field() {
         let mut cfg = default_trend_config();
         cfg.trailing_stop_atr_mult = mult;
         let telegram = trading_engine_core::notifications::TelegramBot::new("", "");
-        let mut s = TrendStrategy::new("BTCUSDT", &cfg, telegram);
+        let mut s = test_trend("BTCUSDT", &cfg, telegram);
         warmup(&mut s, 50000.0);
         enter_position(&mut s, 50000.0, 0.1).await;
         let mut bars = Vec::new();
@@ -396,4 +396,16 @@ async fn test_trailing_stop_binds_to_atr_mult_field() {
     // trail = highest - mult·ATR with identical highest/ATR ⇒ gap = (4-2)·ATR ≫ 0
     assert!(tight - loose > 1.0,
         "trail gap must reflect Δmult·ATR (ATR>0 in this setup), got {}", tight - loose);
+}
+
+/// Per-process temp dir for trend position files, so tests never write into
+/// (or read stale files from) the real `data/` folder.
+fn test_state_dir() -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("trend-tests-{}", std::process::id()));
+    std::fs::create_dir_all(&d).ok();
+    d
+}
+
+fn test_trend(pair: &str, config: &trading_engine_core::config::TrendConfig, telegram: trading_engine_core::notifications::TelegramBot) -> trading_engine_core::strategy::trend::TrendStrategy {
+    trading_engine_core::strategy::trend::TrendStrategy::new_with_state_dir(pair, config, telegram, test_state_dir().to_str().unwrap())
 }

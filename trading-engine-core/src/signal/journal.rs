@@ -3,7 +3,7 @@ use anyhow::Result;
 use chrono::Utc;
 use rusqlite::Connection;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use tracing::{error, info};
 
 pub struct SignalJournal {
@@ -41,7 +41,7 @@ impl SignalJournal {
 
     fn open_journal(db_path: &std::path::Path) -> Result<Self> {
         let conn = Connection::open(db_path)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")?;
         let journal = Self { conn: Mutex::new(conn) };
         journal.init_db()?;
         if let Ok(n) = journal.dedup_closes() {
@@ -53,7 +53,7 @@ impl SignalJournal {
     }
 
     fn init_db(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock();
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS raw_messages (
                 id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -104,7 +104,7 @@ impl SignalJournal {
         parsed_pair: &str,
         parse_reasoning: &str,
     ) {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock();
         if let Err(e) = conn.execute(
             "INSERT INTO raw_messages (timestamp, channel_id, channel_name, message_id, text, parsed_action, parsed_pair, parse_reasoning)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -115,7 +115,7 @@ impl SignalJournal {
     }
 
     pub fn log_trade(&self, trade: &SignalTrade) {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock();
         // Split into two inserts to avoid rusqlite's 16-param tuple limit
         // First: insert the trade with first 14 fields
         let result = conn.execute(
@@ -145,7 +145,7 @@ impl SignalJournal {
     }
 
     pub fn summary(&self, days: i32) -> SummaryResult {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock();
         let where_clause = if days == 0 {
             format!("timestamp >= '{}'", Utc::now().format("%Y-%m-%d"))
         } else if days > 0 {
@@ -201,7 +201,7 @@ impl SignalJournal {
     /// in the same symbol at the identical entry price are indistinguishable
     /// (no position id exists in this schema).
     pub fn dedup_closes(&self) -> Result<usize> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock();
         let n = conn.execute(
             "DELETE FROM signal_trades
              WHERE action LIKE 'CLOSE_%'
@@ -227,7 +227,7 @@ impl SignalJournal {
     /// after them, and counting them closed the remaining 67% of every spot
     /// position that had hit TP1 on each restart (Dec 2026 audit).
     pub fn closed_entries(&self) -> Result<Vec<(String, f64, String, bool)>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT symbol, entry_price, exit_reason, tp3_hit FROM signal_trades
              WHERE action LIKE 'CLOSE_%' AND COALESCE(exit_reason, '') NOT IN ('tp1', 'tp2')"
@@ -240,7 +240,7 @@ impl SignalJournal {
     }
 
     pub fn recent_signals(&self, limit: usize) -> Vec<RecentSignal> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock();
         let mut stmt = match conn.prepare(
             "SELECT timestamp, channel_name, parsed_action, parsed_pair, text
              FROM raw_messages ORDER BY id DESC LIMIT ?1"
@@ -338,7 +338,7 @@ mod tests {
 
     /// The CLOSE rows still in the journal, as (symbol, exit_reason) pairs.
     fn surviving_closes(journal: &SignalJournal) -> Vec<(String, String)> {
-        let conn = journal.conn.lock().unwrap();
+        let conn = journal.conn.lock();
         let mut stmt = conn
             .prepare("SELECT symbol, exit_reason FROM signal_trades WHERE action LIKE 'CLOSE_%' ORDER BY id")
             .unwrap();

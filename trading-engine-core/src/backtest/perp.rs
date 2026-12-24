@@ -1,6 +1,6 @@
 //! Perpetual price/funding source backed by historical bars (no live network).
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use async_trait::async_trait;
 use crate::connector::perp_price::PerpPriceSource;
 use crate::models::bar::Bar;
@@ -18,13 +18,13 @@ impl HistoricalPerpSource {
         Self { marks, funding: funding_rate, clock: Mutex::new(0) }
     }
     /// Advance the harness clock (ms). Called by the replay driver each bar.
-    pub fn set_clock(&self, ts: i64) { *self.clock.lock().unwrap() = ts; }
+    pub fn set_clock(&self, ts: i64) { *self.clock.lock() = ts; }
 }
 
 #[async_trait]
 impl PerpPriceSource for HistoricalPerpSource {
     async fn mark(&self, _symbol: &str) -> Option<f64> {
-        let now = *self.clock.lock().unwrap();
+        let now = *self.clock.lock();
         // greatest key <= now (as-of, no lookahead)
         self.marks.range(..=now).next_back().map(|(_, p)| *p)
     }

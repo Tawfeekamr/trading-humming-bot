@@ -19,7 +19,7 @@ pub struct BinanceRest {
     /// Exchange-legal client ids ↔ engine tags.
     ids: crate::connector::client_id::ClientIdMap,
     /// Per order id: (executedQty, cummulativeQuoteQty) last seen by the poller.
-    executed: std::sync::Mutex<HashMap<String, (f64, f64)>>,
+    executed: parking_lot::Mutex<HashMap<String, (f64, f64)>>,
 }
 
 /// Estimated fee rate for polled live fills (the order endpoint doesn't carry
@@ -232,7 +232,7 @@ impl BinanceRest {
             let now = (num("executedQty"), num("cummulativeQuoteQty"));
             let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("").to_string();
             let side = if v.get("side").and_then(|s| s.as_str()) == Some("SELL") { OrderSide::Sell } else { OrderSide::Buy };
-            let prev = self.executed.lock().unwrap().get(order_id).copied().unwrap_or((0.0, 0.0));
+            let prev = self.executed.lock().get(order_id).copied().unwrap_or((0.0, 0.0));
             if let Some((qty, price)) = fill_delta(prev, now) {
                 fills.push(Fill {
                     fill_id: format!("{}-{}", order_id, now.0),
@@ -245,12 +245,12 @@ impl BinanceRest {
                 });
             }
             match status.as_str() {
-                "FILLED" => { self.executed.lock().unwrap().remove(order_id); done.push(tag.clone()); }
+                "FILLED" => { self.executed.lock().remove(order_id); done.push(tag.clone()); }
                 "CANCELED" | "REJECTED" | "EXPIRED" | "EXPIRED_IN_MATCH" => {
-                    self.executed.lock().unwrap().remove(order_id);
+                    self.executed.lock().remove(order_id);
                     dropped.push(tag.clone());
                 }
-                _ => { self.executed.lock().unwrap().insert(order_id.clone(), now); }
+                _ => { self.executed.lock().insert(order_id.clone(), now); }
             }
         }
         (fills, dropped, done)

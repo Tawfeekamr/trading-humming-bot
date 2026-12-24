@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use axum::Router;
 use axum::routing::{get, post, delete};
-use tower_http::cors::CorsLayer;
 
 use crate::bar_cache::BarCache;
 use crate::connector::Connector;
@@ -51,6 +50,9 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/v1/positions", get(handlers::get_positions))
         .route("/api/v1/book_check", get(handlers::book_check))
         .route("/api/v1/vetoes", get(handlers::recent_vetoes))
-        .layer(CorsLayer::permissive())
+        // No CORS layer on purpose: the dashboard uses Vite's same-origin proxy
+        // and the sidecars call server-to-server, so nobody needs it. A
+        // permissive layer let any web page in the user's browser call
+        // DELETE /orders etc. while the SSM tunnel was open.
         .with_state(state)
 }

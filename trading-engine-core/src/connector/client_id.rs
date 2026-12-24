@@ -8,7 +8,7 @@
 //! engine tag on replies and fills.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MAX_LEN: usize = 36;
@@ -42,13 +42,13 @@ impl ClientIdMap {
     pub fn issue(&self, tagged: &str) -> String {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let id = to_exchange_id(tagged, seq);
-        self.map.lock().unwrap().insert(id.clone(), tagged.to_string());
+        self.map.lock().insert(id.clone(), tagged.to_string());
         id
     }
 
     /// Engine tag for an exchange id (unknown ids are returned unchanged).
     pub fn original(&self, exchange_id: &str) -> String {
-        self.map.lock().unwrap().get(exchange_id).cloned().unwrap_or_else(|| exchange_id.to_string())
+        self.map.lock().get(exchange_id).cloned().unwrap_or_else(|| exchange_id.to_string())
     }
 }
 
